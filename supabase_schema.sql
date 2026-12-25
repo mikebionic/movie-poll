@@ -151,8 +151,9 @@ alter table public.watched enable row level security;
 alter table public.collections enable row level security;
 
 drop policy if exists "Profiles readable by authenticated" on public.profiles;
-create policy "Profiles readable by authenticated"
-  on public.profiles for select to authenticated using (true);
+drop policy if exists "Profiles readable by everyone" on public.profiles;
+create policy "Profiles readable by everyone"
+  on public.profiles for select to anon, authenticated using (true);
 drop policy if exists "Users insert own profile" on public.profiles;
 create policy "Users insert own profile"
   on public.profiles for insert to authenticated with check (auth.uid() = id);
@@ -161,8 +162,9 @@ create policy "Users update own profile"
   on public.profiles for update to authenticated using (auth.uid() = id);
 
 drop policy if exists "Categories readable by authenticated" on public.categories;
-create policy "Categories readable by authenticated"
-  on public.categories for select to authenticated using (true);
+drop policy if exists "Categories readable by everyone" on public.categories;
+create policy "Categories readable by everyone"
+  on public.categories for select to anon, authenticated using (true);
 drop policy if exists "Categories insertable by authenticated" on public.categories;
 create policy "Categories insertable by authenticated"
   on public.categories for insert to authenticated with check (true);
@@ -174,15 +176,17 @@ create policy "Categories deletable by authenticated"
   on public.categories for delete to authenticated using (true);
 
 drop policy if exists "Criteria readable by authenticated" on public.criteria;
-create policy "Criteria readable by authenticated"
-  on public.criteria for select to authenticated using (true);
+drop policy if exists "Criteria readable by everyone" on public.criteria;
+create policy "Criteria readable by everyone"
+  on public.criteria for select to anon, authenticated using (true);
 drop policy if exists "Criteria manageable by authenticated" on public.criteria;
 create policy "Criteria manageable by authenticated"
   on public.criteria for all to authenticated using (true) with check (true);
 
 drop policy if exists "Movies readable by authenticated" on public.movies;
-create policy "Movies readable by authenticated"
-  on public.movies for select to authenticated using (true);
+drop policy if exists "Movies readable by everyone" on public.movies;
+create policy "Movies readable by everyone"
+  on public.movies for select to anon, authenticated using (true);
 drop policy if exists "Movies insertable by authenticated" on public.movies;
 create policy "Movies insertable by authenticated"
   on public.movies for insert to authenticated with check (true);
@@ -194,8 +198,9 @@ create policy "Movies deletable by authenticated"
   on public.movies for delete to authenticated using (true);
 
 drop policy if exists "Ratings readable by authenticated" on public.ratings;
-create policy "Ratings readable by authenticated"
-  on public.ratings for select to authenticated using (true);
+drop policy if exists "Ratings readable by everyone" on public.ratings;
+create policy "Ratings readable by everyone"
+  on public.ratings for select to anon, authenticated using (true);
 drop policy if exists "Users insert own ratings" on public.ratings;
 create policy "Users insert own ratings"
   on public.ratings for insert to authenticated with check (auth.uid() = user_id);
@@ -207,8 +212,9 @@ create policy "Users delete own ratings"
   on public.ratings for delete to authenticated using (auth.uid() = user_id);
 
 drop policy if exists "Watched readable by authenticated" on public.watched;
-create policy "Watched readable by authenticated"
-  on public.watched for select to authenticated using (true);
+drop policy if exists "Watched readable by everyone" on public.watched;
+create policy "Watched readable by everyone"
+  on public.watched for select to anon, authenticated using (true);
 drop policy if exists "Users insert own watched" on public.watched;
 create policy "Users insert own watched"
   on public.watched for insert to authenticated with check (auth.uid() = user_id);
@@ -217,8 +223,9 @@ create policy "Users delete own watched"
   on public.watched for delete to authenticated using (auth.uid() = user_id);
 
 drop policy if exists "Collections readable by authenticated" on public.collections;
-create policy "Collections readable by authenticated"
-  on public.collections for select to authenticated using (true);
+drop policy if exists "Collections readable by everyone" on public.collections;
+create policy "Collections readable by everyone"
+  on public.collections for select to anon, authenticated using (true);
 drop policy if exists "Collections manageable by authenticated" on public.collections;
 create policy "Collections manageable by authenticated"
   on public.collections for all to authenticated using (true) with check (true);

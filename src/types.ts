@@ -78,11 +78,13 @@ export type ActiveTab = 'catalog' | 'board' | 'criteria';
 
 export type SortOption =
   | 'smart_score'
+  | 'imdb_desc'
   | 'watched_count'
   | 'votes_count'
   | 'year_desc'
   | 'manual'
-  | `criterion:${string}`;
+  | `criterion:${string}`
+  | `user:${string}`;
 
 export interface AppState {
   users: UserProfile[];

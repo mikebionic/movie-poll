@@ -17,6 +17,7 @@ import {
   Rows3,
   SlidersHorizontal,
   Upload,
+  X,
 } from 'lucide-react';
 import { AddMovieModal } from './components/AddMovieModal';
 import { AuthModal } from './components/AuthModal';
@@ -38,7 +39,10 @@ import {
   ViewMode,
   WatchFilter,
 } from './types';
-import { computeAllSmartScores } from './utils/smartScore';
+import {
+  computeAllSmartScores,
+  computeSingleRatingWeightedScore,
+} from './utils/smartScore';
 
 const LANG_STORAGE_KEY = 'cinemapoll_lang_v1';
 
@@ -52,11 +56,12 @@ export default function App() {
     authError,
     dbError,
     schemaNotReady,
+    cloudWriteNeedsAuth,
+    dismissCloudWriteNeedsAuth,
     isSupabaseConfigured,
     usingSupabase,
     localPreviewMode,
     supabaseAuthenticated,
-    enterLocalPreview,
     exitLocalPreview,
     refreshSupabaseData,
     seedStarterCatalogToSupabase,
@@ -110,6 +115,7 @@ export default function App() {
   const [selectedCategoryIds, setSelectedCategoryIds] = useState<string[]>([]);
   const [selectedCollectionId, setSelectedCollectionId] = useState<string | null>(null);
   const [watchFilter, setWatchFilter] = useState<WatchFilter>('all');
+  const [selectedRaterUserId, setSelectedRaterUserId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [sortOption, setSortOption] = useState<SortOption>('smart_score');
   const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
@@ -119,6 +125,7 @@ export default function App() {
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [prefillDiscovered, setPrefillDiscovered] = useState<DiscoveredMovie | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [schemaBannerDismissed, setSchemaBannerDismissed] = useState(false);
   const [activeMovieState, setActiveMovieState] = useState<{
     movieId: string;
     focusRating: boolean;
@@ -140,6 +147,16 @@ export default function App() {
     [state.movies, state.ratings, state.criteria]
   );
 
+  // Group all ratings by movieId for O(1) lookup on cards & sorting
+  const ratingsByMovieId = useMemo(() => {
+    const map: Record<string, MovieRating[]> = {};
+    for (const r of state.ratings) {
+      if (!map[r.movieId]) map[r.movieId] = [];
+      map[r.movieId].push(r);
+    }
+    return map;
+  }, [state.ratings]);
+
   // Map current user's ratings by movieId for O(1) lookup
   const currentUserRatingsByMovie = useMemo(() => {
     const map: Record<string, MovieRating> = {};
@@ -150,6 +167,25 @@ export default function App() {
     }
     return map;
   }, [state.ratings, currentUser.id]);
+
+  // Precompute weighted score per (userId, movieId) for member-rating sorting
+  const memberWeightedScoreMap = useMemo(() => {
+    const map: Record<string, Record<string, number>> = {};
+    for (const r of state.ratings) {
+      const score = computeSingleRatingWeightedScore(r.scores, state.criteria);
+      if (score !== null) {
+        if (!map[r.userId]) map[r.userId] = {};
+        map[r.userId][r.movieId] = score;
+      }
+    }
+    return map;
+  }, [state.ratings, state.criteria]);
+
+  const parseExternalRating = (val?: string): number => {
+    if (!val) return -1;
+    const match = val.match(/(\d+(?:\.\d+)?)/);
+    return match ? parseFloat(match[1]) : -1;
+  };
 
   // Comparator applied AFTER filtering & inside each category section
   const sortMoviesList = useCallback(
@@ -162,10 +198,19 @@ export default function App() {
         if (sortOption === 'manual') {
           return a.manualOrder - b.manualOrder;
         }
+        if (sortOption === 'imdb_desc') {
+          const rA = parseExternalRating(a.externalRating);
+          const rB = parseExternalRating(b.externalRating);
+          if (rB !== rA) return rB - rA;
+          return (bdB?.smartScore ?? -1) - (bdA?.smartScore ?? -1);
+        }
         if (sortOption === 'smart_score') {
           const sA = bdA?.smartScore ?? -1;
           const sB = bdB?.smartScore ?? -1;
           if (sB !== sA) return sB - sA;
+          const rA = parseExternalRating(a.externalRating);
+          const rB = parseExternalRating(b.externalRating);
+          if (rB !== rA) return rB - rA;
           return (bdB?.voteCount ?? 0) - (bdA?.voteCount ?? 0);
         }
         if (sortOption === 'watched_count') {
@@ -190,11 +235,18 @@ export default function App() {
           if (cB !== cA) return cB - cA;
           return (bdB?.smartScore ?? -1) - (bdA?.smartScore ?? -1);
         }
+        if (sortOption.startsWith('user:')) {
+          const targetUid = sortOption.slice('user:'.length);
+          const uA = memberWeightedScoreMap[targetUid]?.[a.id] ?? -1;
+          const uB = memberWeightedScoreMap[targetUid]?.[b.id] ?? -1;
+          if (uB !== uA) return uB - uA;
+          return (bdB?.smartScore ?? -1) - (bdA?.smartScore ?? -1);
+        }
         return 0;
       });
       return copy;
     },
-    [smartScoresByMovieId, sortOption]
+    [smartScoresByMovieId, sortOption, memberWeightedScoreMap]
   );
 
   const activeCollection = useMemo(
@@ -233,6 +285,11 @@ export default function App() {
         return false;
       }
 
+      if (selectedRaterUserId) {
+        const hasRated = memberWeightedScoreMap[selectedRaterUserId]?.[movie.id] !== undefined;
+        if (!hasRated) return false;
+      }
+
       if (query) {
         const haystack = [
           movie.title,
@@ -258,6 +315,8 @@ export default function App() {
     state.users,
     activeCollection,
     selectedCategoryIds,
+    selectedRaterUserId,
+    memberWeightedScoreMap,
     watchFilter,
     currentUser.id,
     searchQuery,
@@ -303,16 +362,35 @@ export default function App() {
     );
   };
 
+  const handleSelectRater = useCallback((userId: string | null) => {
+    setSelectedRaterUserId(userId);
+    if (userId) {
+      setSortOption(`user:${userId}`);
+    } else {
+      setSortOption((prev) => (prev.startsWith('user:') ? 'smart_score' : prev));
+    }
+  }, []);
+
+  const handleSortChange = useCallback((nextSort: SortOption) => {
+    setSortOption(nextSort);
+    if (nextSort.startsWith('user:')) {
+      setSelectedRaterUserId(nextSort.slice('user:'.length));
+    }
+  }, []);
+
   const handleResetFilters = () => {
     setSelectedCategoryIds([]);
     setSelectedCollectionId(null);
+    setSelectedRaterUserId(null);
     setWatchFilter('all');
     setSearchQuery('');
+    setSortOption((prev) => (prev.startsWith('user:') ? 'smart_score' : prev));
   };
 
   const hasActiveFilters =
     selectedCategoryIds.length > 0 ||
     selectedCollectionId !== null ||
+    selectedRaterUserId !== null ||
     watchFilter !== 'all' ||
     searchQuery.trim().length > 0;
 
@@ -408,7 +486,9 @@ export default function App() {
           criteriaAverages: {},
         }
       }
+      movieRatings={ratingsByMovieId[movie.id] || []}
       userRating={currentUserRatingsByMovie[movie.id]}
+      selectedRaterUserId={selectedRaterUserId}
       isManualSort={sortOption === 'manual'}
       isDragging={draggedMovieId === movie.id}
       isDragOver={dragOverMovieId === movie.id}
@@ -422,15 +502,13 @@ export default function App() {
         }
         if (activeTab === 'criteria') setActiveTab('catalog');
       }}
+      onSelectRater={(uid) => handleSelectRater(selectedRaterUserId === uid ? null : uid)}
       onDragStart={handleDragStart}
       onDragOver={handleDragOver}
       onDrop={handleDrop}
       onDragEnd={handleDragEnd}
     />
   );
-
-  const showAuthGate = usingSupabase && !supabaseAuthenticated && !loading;
-  const showSchemaSetup = usingSupabase && supabaseAuthenticated && schemaNotReady && !loading;
 
   return (
     <div className="min-h-screen text-white flex flex-col">
@@ -447,10 +525,6 @@ export default function App() {
         onOpenAuthModal={() => setAuthModalOpen(true)}
         onSignOut={signOut}
         onOpenAddMovie={() => {
-          if (showAuthGate) {
-            setAuthModalOpen(true);
-            return;
-          }
           setPrefillDiscovered(null);
           setAddModalOpen(true);
         }}
@@ -461,37 +535,35 @@ export default function App() {
       />
 
       {/* Mobile compact navigation strip */}
-      {!showAuthGate && !showSchemaSetup && (
-        <div className="flex items-center justify-around border-b border-white/[0.08] bg-white/[0.03] px-2 py-1.5 backdrop-blur-xl md:hidden">
-          {(
-            [
-              { id: 'catalog', label: t.nav.catalog, icon: LayoutGrid },
-              { id: 'board', label: t.nav.board, icon: Rows3 },
-              { id: 'criteria', label: t.nav.criteria, icon: SlidersHorizontal },
-            ] as const
-          ).map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                  active ? 'bg-[#0A84FF]/25 text-white' : 'text-white/55'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <div className="flex items-center justify-around border-b border-white/[0.08] bg-white/[0.03] px-2 py-1.5 backdrop-blur-xl md:hidden">
+        {(
+          [
+            { id: 'catalog', label: t.nav.catalog, icon: LayoutGrid },
+            { id: 'board', label: t.nav.board, icon: Rows3 },
+            { id: 'criteria', label: t.nav.criteria, icon: SlidersHorizontal },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                active ? 'bg-[#0A84FF]/25 text-white' : 'text-white/55'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </div>
 
       {/* Main layout */}
       <div className="mx-auto flex w-full max-w-[1600px] flex-1">
-        {activeTab !== 'criteria' && !showAuthGate && !showSchemaSetup && (
+        {activeTab !== 'criteria' && (
           <Sidebar
             lang={lang}
             categories={state.categories}
@@ -531,6 +603,65 @@ export default function App() {
             </div>
           )}
 
+          {schemaNotReady && !schemaBannerDismissed && !loading && (
+            <div className="apple-glass mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border-[#5AC8FA]/25 bg-[#0A84FF]/[0.08] px-4 py-2.5 text-xs text-white/85">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Database className="h-4 w-4 shrink-0 text-[#5AC8FA]" />
+                <span className="leading-snug">{t.app.localReadyBanner}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href="https://supabase.com/dashboard/project/cukjfhwucrkctalwiaxi/sql/new"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-xl border border-[#5AC8FA]/35 bg-[#0A84FF]/20 px-2.5 py-1 font-semibold text-white hover:bg-[#0A84FF]/35"
+                >
+                  <span>SQL Editor</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+                <button
+                  type="button"
+                  onClick={refreshSupabaseData}
+                  className="inline-flex items-center gap-1 rounded-xl border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 font-semibold text-white/85 hover:bg-white/[0.12] cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>{t.app.retry}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSchemaBannerDismissed(true)}
+                  aria-label={t.app.dismiss}
+                  className="rounded-lg p-1 text-white/55 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {cloudWriteNeedsAuth && !supabaseAuthenticated && usingSupabase && (
+            <div className="apple-glass mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border-amber-300/25 bg-amber-400/[0.08] px-4 py-2.5 text-xs text-amber-50">
+              <span className="leading-snug">{t.app.syncNeedsSignInBanner}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setAuthModalOpen(true)}
+                  className="rounded-xl bg-[#0A84FF] px-3 py-1 font-semibold text-white hover:bg-[#2997FF] cursor-pointer"
+                >
+                  {t.header.signIn}
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissCloudWriteNeedsAuth}
+                  aria-label={t.app.dismiss}
+                  className="rounded-lg p-1 text-white/60 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {loading ? (
             <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
               {Array.from({ length: 10 }).map((_, idx) => (
@@ -546,72 +677,6 @@ export default function App() {
                   </div>
                 </div>
               ))}
-            </div>
-          ) : showAuthGate ? (
-            <AuthModal
-              inline
-              lang={lang}
-              onLanguageChange={setLang}
-              authError={authError}
-              onSignInAnonymously={signInAnonymously}
-              onSignInWithGoogle={signInWithGoogle}
-              onSignIn={signInWithEmail}
-              onSignUp={signUpWithEmail}
-              onEnterLocalPreview={enterLocalPreview}
-            />
-          ) : showSchemaSetup ? (
-            <div className="apple-glass-sheet mx-auto max-w-2xl rounded-3xl p-6 sm:p-8 space-y-5">
-              <div className="flex items-start gap-3.5">
-                <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#0A84FF]/20 text-[#5AC8FA] ring-1 ring-[#5AC8FA]/35">
-                  <Database className="h-5 w-5" />
-                </span>
-                <div>
-                  <h1 className="text-xl font-bold text-white">{t.app.schemaTitle}</h1>
-                  <p className="mt-1.5 text-sm leading-relaxed text-white/60">
-                    {t.app.schemaSubtitle}
-                  </p>
-                </div>
-              </div>
-
-              <div className="apple-glass-subtle space-y-2 rounded-2xl p-4 text-xs text-white/75">
-                <div className="font-semibold text-white">{t.app.schemaStep1Title}</div>
-                <p className="text-white/60">{t.app.schemaStep1Body}</p>
-                <a
-                  href="https://supabase.com/dashboard/project/cukjfhwucrkctalwiaxi/sql/new"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 font-semibold text-[#5AC8FA] hover:text-white"
-                >
-                  <span>{t.app.schemaOpenSql}</span>
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </a>
-              </div>
-
-              <div className="apple-glass-subtle space-y-2 rounded-2xl p-4 text-xs">
-                <div className="font-semibold text-white">{t.app.schemaStep2Title}</div>
-                <pre className="overflow-x-auto font-mono text-[11px] leading-relaxed text-[#5AC8FA]">
-{`npx supabase link --project-ref cukjfhwucrkctalwiaxi
-npx supabase db push --yes --remote`}
-                </pre>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3 pt-1">
-                <button
-                  type="button"
-                  onClick={refreshSupabaseData}
-                  className="inline-flex items-center gap-1.5 rounded-2xl bg-[#0A84FF] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#2997FF] cursor-pointer"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  <span>{t.app.schemaCheckAgain}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={enterLocalPreview}
-                  className="rounded-2xl border border-white/[0.14] bg-white/[0.05] px-4 py-2.5 text-xs font-semibold text-white/80 hover:bg-white/[0.1] hover:text-white cursor-pointer"
-                >
-                  {t.app.schemaOpenDemo}
-                </button>
-              </div>
             </div>
           ) : activeTab === 'criteria' ? (
             <CriteriaManager
@@ -635,10 +700,14 @@ npx supabase db push --yes --remote`}
                 searchQuery={searchQuery}
                 onSearchChange={setSearchQuery}
                 sortOption={sortOption}
-                onSortChange={setSortOption}
+                onSortChange={handleSortChange}
                 viewMode={viewMode}
                 onViewModeChange={handleViewModeChange}
                 criteria={state.criteria}
+                users={state.users}
+                ratings={state.ratings}
+                selectedRaterUserId={selectedRaterUserId}
+                onSelectRater={handleSelectRater}
                 existingMovies={state.movies}
                 filteredCount={filteredMovies.length}
                 totalCount={state.movies.length}

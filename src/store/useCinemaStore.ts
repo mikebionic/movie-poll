@@ -12,8 +12,9 @@ import {
   UserProfile,
 } from '../types';
 
-const STORAGE_KEY = 'kinoklub_app_state_v1';
-const USER_STORAGE_KEY = 'kinoklub_active_user_v1';
+const STORAGE_KEY = 'cinemapoll_state_v2';
+const USER_STORAGE_KEY = 'cinemapoll_active_user_v2';
+const GUEST_NAME_KEY = 'cinemapoll_guest_name_v1';
 
 function createId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -60,6 +61,24 @@ function isMissingTableError(error: { code?: string; message?: string } | null):
   );
 }
 
+function isPermissionDeniedError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  return (
+    error.code === '42501' ||
+    (error.message || '').toLowerCase().includes('permission denied')
+  );
+}
+
+function loadGuestName(): string {
+  try {
+    const saved = localStorage.getItem(GUEST_NAME_KEY);
+    if (saved && saved.trim()) return saved.trim();
+  } catch {
+    // ignore
+  }
+  return 'Guest';
+}
+
 const AVATAR_PALETTE = ['#0A84FF', '#30D158', '#BF5AF2', '#FF375F', '#5AC8FA', '#FF9F0A'];
 
 function pickAvatarColor(seed: string): string {
@@ -100,23 +119,15 @@ export interface AuthActionResult {
 
 export function useCinemaStore() {
   const [localPreviewMode, setLocalPreviewMode] = useState<boolean>(!isSupabaseConfigured);
-  const usingSupabase = isSupabaseConfigured && !localPreviewMode;
+  const [schemaNotReady, setSchemaNotReady] = useState<boolean>(false);
+  const [cloudWriteNeedsAuth, setCloudWriteNeedsAuth] = useState<boolean>(false);
+  const [guestName, setGuestName] = useState<string>(loadGuestName);
 
-  const [state, setState] = useState<AppState>(() =>
-    isSupabaseConfigured
-      ? {
-          users: [],
-          categories: [],
-          criteria: SEED_CRITERIA,
-          movies: [],
-          ratings: [],
-          collections: [],
-        }
-      : loadLocalState()
-  );
+  const usingSupabase = isSupabaseConfigured && !localPreviewMode && !schemaNotReady;
+
+  const [state, setState] = useState<AppState>(() => loadLocalState());
 
   const [currentUserId, setCurrentUserId] = useState<string>(() => {
-    if (isSupabaseConfigured) return '';
     try {
       const saved = localStorage.getItem(USER_STORAGE_KEY);
       if (saved && INITIAL_SEED_STATE.users.some((u) => u.id === saved)) {
@@ -138,11 +149,11 @@ export function useCinemaStore() {
   const [seedingCloud, setSeedingCloud] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [dbError, setDbError] = useState<string | null>(null);
-  const [schemaNotReady, setSchemaNotReady] = useState<boolean>(false);
   const [supabaseAuthenticated, setSupabaseAuthenticated] = useState<boolean>(false);
   const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
 
   const resyncTimerRef = useRef<number | null>(null);
+  const anonDisabledRef = useRef<boolean>(false);
 
   // Switch between local demo preview and hosted Supabase cleanly
   const enterLocalPreview = useCallback(() => {
@@ -215,8 +226,14 @@ export function useCinemaStore() {
         collectionsRes.error;
 
       if (firstError) {
-        if (isMissingTableError(firstError)) {
+        if (isMissingTableError(firstError) || isPermissionDeniedError(firstError)) {
           setSchemaNotReady(true);
+          setState(loadLocalState());
+          setCurrentUserId((prev) =>
+            INITIAL_SEED_STATE.users.some((u) => u.id === prev)
+              ? prev
+              : INITIAL_SEED_STATE.users[0].id
+          );
         } else {
           setDbError(firstError.message);
         }
@@ -340,9 +357,9 @@ export function useCinemaStore() {
     []
   );
 
-  // Supabase Auth session listener
+  // Supabase Auth session listener — always loads library immediately, even without login
   useEffect(() => {
-    if (!usingSupabase || !supabase) return;
+    if (!isSupabaseConfigured || localPreviewMode || !supabase) return;
 
     let active = true;
 
@@ -350,29 +367,27 @@ export function useCinemaStore() {
       if (!active) return;
       const sessionUser = data.session?.user;
       const uid = sessionUser?.id || '';
-      setCurrentUserId(uid);
       setSupabaseAuthenticated(Boolean(uid));
       if (sessionUser) {
+        setCurrentUserId(uid);
         await ensureUserProfile(sessionUser);
-        await fetchSupabaseData();
-      } else {
-        setLoading(false);
       }
+      await fetchSupabaseData();
     });
 
     const { data: sub } = supabase.auth.onAuthStateChange(async (_event, session) => {
       if (!active) return;
       const sessionUser = session?.user;
       const uid = sessionUser?.id || '';
-      setCurrentUserId(uid);
       setSupabaseAuthenticated(Boolean(uid));
       if (sessionUser) {
+        setCurrentUserId(uid);
+        setCloudWriteNeedsAuth(false);
         await ensureUserProfile(sessionUser);
-        await fetchSupabaseData();
+        await fetchSupabaseData(true);
       } else {
         setAuthUserMeta(null);
-        setSchemaNotReady(false);
-        setLoading(false);
+        await fetchSupabaseData(true);
       }
     });
 
@@ -380,11 +395,11 @@ export function useCinemaStore() {
       active = false;
       sub.subscription.unsubscribe();
     };
-  }, [usingSupabase, ensureUserProfile, fetchSupabaseData]);
+  }, [localPreviewMode, ensureUserProfile, fetchSupabaseData]);
 
   // Supabase Realtime (postgres_changes) subscription across all collaborative tables
   useEffect(() => {
-    if (!usingSupabase || !supabase || !supabaseAuthenticated || schemaNotReady) {
+    if (!usingSupabase || !supabase || schemaNotReady) {
       setRealtimeConnected(false);
       return;
     }
@@ -524,7 +539,49 @@ export function useCinemaStore() {
       supabase?.removeChannel(channel);
       setRealtimeConnected(false);
     };
-  }, [usingSupabase, supabaseAuthenticated, schemaNotReady, fetchSupabaseData]);
+  }, [usingSupabase, schemaNotReady, fetchSupabaseData]);
+
+  // Silently create a guest Supabase session on first write if user hasn't signed in yet
+  const ensureCloudWriteSession = useCallback(async (): Promise<string | null> => {
+    if (!usingSupabase || !supabase) return null;
+    if (supabaseAuthenticated && currentUserId) return currentUserId;
+    if (anonDisabledRef.current) {
+      setCloudWriteNeedsAuth(true);
+      return null;
+    }
+
+    const activeGuestName = guestName.trim() || 'Guest';
+    const avatarColor = pickAvatarColor(activeGuestName);
+    const { data, error } = await supabase.auth.signInAnonymously({
+      options: {
+        data: {
+          display_name: activeGuestName,
+          avatar_color: avatarColor,
+          is_anonymous_guest: true,
+        },
+      },
+    });
+
+    if (error || !data.user) {
+      anonDisabledRef.current = true;
+      setCloudWriteNeedsAuth(true);
+      return null;
+    }
+
+    setCurrentUserId(data.user.id);
+    setSupabaseAuthenticated(true);
+    setCloudWriteNeedsAuth(false);
+    setAuthUserMeta({ name: activeGuestName, color: avatarColor, isAnonymous: true });
+    await supabase.from('profiles').upsert(
+      {
+        id: data.user.id,
+        display_name: activeGuestName,
+        avatar_color: avatarColor,
+      },
+      { onConflict: 'id' }
+    );
+    return data.user.id;
+  }, [usingSupabase, supabaseAuthenticated, currentUserId, guestName]);
 
   // Supabase Auth helpers: Anonymous (Name-only), Google OAuth, Email/Password, Display Name update
   const signInAnonymously = useCallback(async (displayName: string): Promise<AuthActionResult> => {
@@ -597,6 +654,12 @@ export function useCinemaStore() {
     async (newName: string) => {
       const clean = newName.trim();
       if (!clean) return;
+      setGuestName(clean);
+      try {
+        localStorage.setItem(GUEST_NAME_KEY, clean);
+      } catch {
+        // ignore
+      }
       if (!usingSupabase) {
         setState((prev) => ({
           ...prev,
@@ -606,7 +669,7 @@ export function useCinemaStore() {
         }));
         return;
       }
-      if (!supabase || !currentUserId) return;
+      if (!supabase || !supabaseAuthenticated || !currentUserId) return;
       setAuthUserMeta((prev) => (prev ? { ...prev, name: clean } : prev));
       setState((prev) => ({
         ...prev,
@@ -619,7 +682,7 @@ export function useCinemaStore() {
         supabase.from('profiles').update({ display_name: clean }).eq('id', currentUserId),
       ]);
     },
-    [usingSupabase, currentUserId]
+    [usingSupabase, supabaseAuthenticated, currentUserId]
   );
 
   const signInWithEmail = useCallback(
@@ -667,18 +730,34 @@ export function useCinemaStore() {
   const signOut = useCallback(async () => {
     if (!supabase) return;
     await supabase.auth.signOut();
+    setAuthUserMeta(null);
+    setSupabaseAuthenticated(false);
+    setCurrentUserId('');
+    // Strip any temporary local guest watched entries when returning to anonymous state
+    setState((prev) => ({
+      ...prev,
+      movies: prev.movies.map((m) => ({
+        ...m,
+        watchedBy: m.watchedBy.filter((uid) => uid !== 'guest-local'),
+      })),
+    }));
   }, []);
 
   // Seed starter movie list into an empty hosted Supabase project
   const seedStarterCatalogToSupabase = useCallback(async () => {
-    if (!usingSupabase || !supabase || !currentUserId) return;
+    if (!usingSupabase || !supabase) return;
     setSeedingCloud(true);
     setDbError(null);
     try {
+      const uid = await ensureCloudWriteSession();
+      if (!uid) {
+        setState(INITIAL_SEED_STATE);
+        return;
+      }
       const catRows = INITIAL_SEED_STATE.categories.map((c) => ({
         name: c.name,
         color: c.color,
-        created_by: currentUserId,
+        created_by: uid,
       }));
       await supabase.from('categories').upsert(catRows, { onConflict: 'name' });
       const { data: savedCats } = await supabase.from('categories').select('id, name');
@@ -707,7 +786,7 @@ export function useCinemaStore() {
         note: m.note || null,
         category_ids: m.categoryIds.map((id) => catIdMap[id]).filter(Boolean),
         manual_order: idx,
-        added_by: currentUserId,
+        added_by: uid,
       }));
 
       const { data: insertedMovies, error: moviesErr } = await supabase
@@ -732,7 +811,7 @@ export function useCinemaStore() {
         name: col.name,
         description: col.description,
         movie_ids: col.movieIds.map((id) => movieIdMap[id]).filter(Boolean),
-        created_by: currentUserId,
+        created_by: uid,
       }));
 
       if (colRows.length > 0) {
@@ -745,27 +824,36 @@ export function useCinemaStore() {
     } finally {
       setSeedingCloud(false);
     }
-  }, [usingSupabase, currentUserId, fetchSupabaseData]);
+  }, [usingSupabase, ensureCloudWriteSession, fetchSupabaseData]);
 
   const foundProfile = state.users.find((u) => u.id === currentUserId);
-  const currentUser: UserProfile = foundProfile
-    ? { ...foundProfile, isAnonymous: authUserMeta?.isAnonymous }
-    : authUserMeta && currentUserId
-    ? {
-        id: currentUserId,
-        name: authUserMeta.name,
-        initials: getInitials(authUserMeta.name),
-        color: authUserMeta.color,
-        email: authUserMeta.email,
-        isAnonymous: authUserMeta.isAnonymous,
-      }
-    : state.users[0] || {
-        id: currentUserId || 'guest',
-        name: 'Guest',
-        initials: 'GU',
-        color: '#0A84FF',
-        isAnonymous: true,
-      };
+  const currentUser: UserProfile =
+    usingSupabase && !supabaseAuthenticated
+      ? {
+          id: 'guest-local',
+          name: guestName,
+          initials: getInitials(guestName),
+          color: pickAvatarColor(guestName),
+          isAnonymous: true,
+        }
+      : foundProfile
+      ? { ...foundProfile, isAnonymous: authUserMeta?.isAnonymous }
+      : authUserMeta && currentUserId
+      ? {
+          id: currentUserId,
+          name: authUserMeta.name,
+          initials: getInitials(authUserMeta.name),
+          color: authUserMeta.color,
+          email: authUserMeta.email,
+          isAnonymous: authUserMeta.isAnonymous,
+        }
+      : state.users[0] || {
+          id: currentUserId || 'guest',
+          name: guestName,
+          initials: getInitials(guestName),
+          color: '#0A84FF',
+          isAnonymous: true,
+        };
 
   // Toggle watched status for current user
   const toggleWatched = useCallback(
@@ -788,17 +876,19 @@ export function useCinemaStore() {
         }),
       }));
 
-      if (usingSupabase && supabase && uid) {
+      if (usingSupabase && supabase) {
+        const cloudUid = await ensureCloudWriteSession();
+        if (!cloudUid) return;
         if (willBeWatched) {
           await supabase
             .from('watched')
-            .upsert({ movie_id: movieId, user_id: uid }, { onConflict: 'movie_id,user_id' });
+            .upsert({ movie_id: movieId, user_id: cloudUid }, { onConflict: 'movie_id,user_id' });
         } else {
-          await supabase.from('watched').delete().match({ movie_id: movieId, user_id: uid });
+          await supabase.from('watched').delete().match({ movie_id: movieId, user_id: cloudUid });
         }
       }
     },
-    [currentUser.id, usingSupabase]
+    [currentUser.id, usingSupabase, ensureCloudWriteSession]
   );
 
   // Save or update multi-criteria rating for current user
@@ -843,11 +933,13 @@ export function useCinemaStore() {
         };
       });
 
-      if (usingSupabase && supabase && uid) {
+      if (usingSupabase && supabase) {
+        const cloudUid = await ensureCloudWriteSession();
+        if (!cloudUid) return;
         await supabase.from('ratings').upsert(
           {
             movie_id: movieId,
-            user_id: uid,
+            user_id: cloudUid,
             scores,
             comment: comment.trim(),
             updated_at: now,
@@ -856,10 +948,10 @@ export function useCinemaStore() {
         );
         await supabase
           .from('watched')
-          .upsert({ movie_id: movieId, user_id: uid }, { onConflict: 'movie_id,user_id' });
+          .upsert({ movie_id: movieId, user_id: cloudUid }, { onConflict: 'movie_id,user_id' });
       }
     },
-    [currentUser.id, usingSupabase]
+    [currentUser.id, usingSupabase, ensureCloudWriteSession]
   );
 
   const deleteRating = useCallback(
@@ -870,11 +962,13 @@ export function useCinemaStore() {
         ratings: prev.ratings.filter((r) => !(r.movieId === movieId && r.userId === uid)),
       }));
 
-      if (usingSupabase && supabase && uid) {
-        await supabase.from('ratings').delete().match({ movie_id: movieId, user_id: uid });
+      if (usingSupabase && supabase) {
+        const cloudUid = await ensureCloudWriteSession();
+        if (!cloudUid) return;
+        await supabase.from('ratings').delete().match({ movie_id: movieId, user_id: cloudUid });
       }
     },
-    [currentUser.id, usingSupabase]
+    [currentUser.id, usingSupabase, ensureCloudWriteSession]
   );
 
   const addMovie = useCallback(
@@ -882,7 +976,7 @@ export function useCinemaStore() {
       const newMovieId = createId('m');
       const now = new Date().toISOString();
 
-      if (!usingSupabase) {
+      const applyLocalAdd = () => {
         setState((prev) => {
           const minOrder = prev.movies.reduce((min, m) => Math.min(min, m.manualOrder), 0);
           const newMovie: Movie = {
@@ -922,57 +1016,65 @@ export function useCinemaStore() {
             collections,
           };
         });
+      };
+
+      if (!usingSupabase || !supabase) {
+        applyLocalAdd();
         return;
       }
 
-      if (supabase) {
-        const minOrder = state.movies.reduce((min, m) => Math.min(min, m.manualOrder), 0);
-        const { data: inserted, error } = await supabase
-          .from('movies')
-          .insert({
-            title: payload.title.trim(),
-            title_ru: payload.titleRu?.trim() || null,
-            original_title: payload.originalTitle?.trim() || null,
-            year: payload.year || null,
-            runtime_minutes: payload.runtimeMinutes || null,
-            director: payload.director?.trim() || null,
-            external_rating: payload.externalRating?.trim() || null,
-            external_rating_source: payload.externalRatingSource?.trim() || null,
-            imdb_id: payload.imdbId?.trim() || null,
-            genres: payload.genres || [],
-            poster_url: payload.posterUrl?.trim() || null,
-            description: payload.description.trim() || '',
-            description_ru: payload.descriptionRu?.trim() || '',
-            external_url: payload.externalUrl?.trim() || null,
-            media_type: payload.mediaType,
-            note: payload.note?.trim() || null,
-            category_ids: payload.categoryIds,
-            manual_order: minOrder - 1,
-            added_by: currentUser.id || null,
-          })
-          .select('id')
-          .single();
+      const cloudUid = await ensureCloudWriteSession();
+      if (!cloudUid) {
+        applyLocalAdd();
+        return;
+      }
 
-        if (error) {
-          setDbError(error.message);
-          return;
-        }
+      const minOrder = state.movies.reduce((min, m) => Math.min(min, m.manualOrder), 0);
+      const { data: inserted, error } = await supabase
+        .from('movies')
+        .insert({
+          title: payload.title.trim(),
+          title_ru: payload.titleRu?.trim() || null,
+          original_title: payload.originalTitle?.trim() || null,
+          year: payload.year || null,
+          runtime_minutes: payload.runtimeMinutes || null,
+          director: payload.director?.trim() || null,
+          external_rating: payload.externalRating?.trim() || null,
+          external_rating_source: payload.externalRatingSource?.trim() || null,
+          imdb_id: payload.imdbId?.trim() || null,
+          genres: payload.genres || [],
+          poster_url: payload.posterUrl?.trim() || null,
+          description: payload.description.trim() || '',
+          description_ru: payload.descriptionRu?.trim() || '',
+          external_url: payload.externalUrl?.trim() || null,
+          media_type: payload.mediaType,
+          note: payload.note?.trim() || null,
+          category_ids: payload.categoryIds,
+          manual_order: minOrder - 1,
+          added_by: cloudUid,
+        })
+        .select('id')
+        .single();
 
-        if (inserted?.id && payload.collectionIds?.length) {
-          for (const colId of payload.collectionIds) {
-            const col = state.collections.find((c) => c.id === colId);
-            if (col) {
-              await supabase
-                .from('collections')
-                .update({ movie_ids: [inserted.id, ...col.movieIds] })
-                .eq('id', colId);
-            }
+      if (error) {
+        setDbError(error.message);
+        return;
+      }
+
+      if (inserted?.id && payload.collectionIds?.length) {
+        for (const colId of payload.collectionIds) {
+          const col = state.collections.find((c) => c.id === colId);
+          if (col) {
+            await supabase
+              .from('collections')
+              .update({ movie_ids: [inserted.id, ...col.movieIds] })
+              .eq('id', colId);
           }
         }
-        await fetchSupabaseData(true);
       }
+      await fetchSupabaseData(true);
     },
-    [usingSupabase, state.movies, state.collections, currentUser.id, fetchSupabaseData]
+    [usingSupabase, state.movies, state.collections, ensureCloudWriteSession, fetchSupabaseData]
   );
 
   const updateMovie = useCallback(
@@ -983,6 +1085,8 @@ export function useCinemaStore() {
       }));
 
       if (usingSupabase && supabase) {
+        const cloudUid = await ensureCloudWriteSession();
+        if (!cloudUid) return;
         const dbPatch: Record<string, unknown> = {};
         if (patch.title !== undefined) dbPatch.title = patch.title;
         if (patch.titleRu !== undefined) dbPatch.title_ru = patch.titleRu || null;
@@ -1007,7 +1111,7 @@ export function useCinemaStore() {
         }
       }
     },
-    [usingSupabase]
+    [usingSupabase, ensureCloudWriteSession]
   );
 
   const deleteMovie = useCallback(
@@ -1023,10 +1127,12 @@ export function useCinemaStore() {
       }));
 
       if (usingSupabase && supabase) {
+        const cloudUid = await ensureCloudWriteSession();
+        if (!cloudUid) return;
         await supabase.from('movies').delete().eq('id', movieId);
       }
     },
-    [usingSupabase]
+    [usingSupabase, ensureCloudWriteSession]
   );
 
   const reorderMovies = useCallback(
@@ -1054,6 +1160,8 @@ export function useCinemaStore() {
       });
 
       if (usingSupabase && supabase && updatedPairs.length > 0) {
+        const cloudUid = await ensureCloudWriteSession();
+        if (!cloudUid) return;
         await Promise.all(
           updatedPairs.map((pair) =>
             supabase!.from('movies').update({ manual_order: pair.manualOrder }).eq('id', pair.id)
@@ -1061,27 +1169,33 @@ export function useCinemaStore() {
         );
       }
     },
-    [usingSupabase]
+    [usingSupabase, ensureCloudWriteSession]
   );
 
   const addCategory = useCallback(
     async (name: string, color: string) => {
       const trimmed = name.trim();
       if (!trimmed) return;
-      if (!usingSupabase) {
+      const applyLocal = () => {
         const newCat: Category = { id: createId('cat'), name: trimmed, color };
         setState((prev) => ({ ...prev, categories: [...prev.categories, newCat] }));
+      };
+      if (!usingSupabase || !supabase) {
+        applyLocal();
         return;
       }
 
-      if (supabase) {
-        await supabase
-          .from('categories')
-          .insert({ name: trimmed, color, created_by: currentUser.id || null });
-        await fetchSupabaseData(true);
+      const cloudUid = await ensureCloudWriteSession();
+      if (!cloudUid) {
+        applyLocal();
+        return;
       }
+      await supabase
+        .from('categories')
+        .insert({ name: trimmed, color, created_by: cloudUid });
+      await fetchSupabaseData(true);
     },
-    [usingSupabase, currentUser.id, fetchSupabaseData]
+    [usingSupabase, ensureCloudWriteSession, fetchSupabaseData]
   );
 
   const deleteCategory = useCallback(
@@ -1096,17 +1210,19 @@ export function useCinemaStore() {
       }));
 
       if (usingSupabase && supabase) {
+        const cloudUid = await ensureCloudWriteSession();
+        if (!cloudUid) return;
         await supabase.from('categories').delete().eq('id', categoryId);
       }
     },
-    [usingSupabase]
+    [usingSupabase, ensureCloudWriteSession]
   );
 
   const addCollection = useCallback(
     async (name: string, description: string) => {
       const trimmed = name.trim();
       if (!trimmed) return;
-      if (!usingSupabase) {
+      const applyLocal = () => {
         const col: MovieCollection = {
           id: createId('col'),
           name: trimmed,
@@ -1114,20 +1230,26 @@ export function useCinemaStore() {
           movieIds: [],
         };
         setState((prev) => ({ ...prev, collections: [...prev.collections, col] }));
+      };
+      if (!usingSupabase || !supabase) {
+        applyLocal();
         return;
       }
 
-      if (supabase) {
-        await supabase.from('collections').insert({
-          name: trimmed,
-          description: description.trim(),
-          movie_ids: [],
-          created_by: currentUser.id || null,
-        });
-        await fetchSupabaseData(true);
+      const cloudUid = await ensureCloudWriteSession();
+      if (!cloudUid) {
+        applyLocal();
+        return;
       }
+      await supabase.from('collections').insert({
+        name: trimmed,
+        description: description.trim(),
+        movie_ids: [],
+        created_by: cloudUid,
+      });
+      await fetchSupabaseData(true);
     },
-    [usingSupabase, currentUser.id, fetchSupabaseData]
+    [usingSupabase, ensureCloudWriteSession, fetchSupabaseData]
   );
 
   const deleteCollection = useCallback(
@@ -1138,10 +1260,12 @@ export function useCinemaStore() {
       }));
 
       if (usingSupabase && supabase) {
+        const cloudUid = await ensureCloudWriteSession();
+        if (!cloudUid) return;
         await supabase.from('collections').delete().eq('id', collectionId);
       }
     },
-    [usingSupabase]
+    [usingSupabase, ensureCloudWriteSession]
   );
 
   const toggleMovieInCollection = useCallback(
@@ -1161,13 +1285,15 @@ export function useCinemaStore() {
       }));
 
       if (usingSupabase && supabase) {
+        const cloudUid = await ensureCloudWriteSession();
+        if (!cloudUid) return;
         await supabase
           .from('collections')
           .update({ movie_ids: nextMovieIds })
           .eq('id', collectionId);
       }
     },
-    [usingSupabase]
+    [usingSupabase, ensureCloudWriteSession]
   );
 
   const addCriterion = useCallback(
@@ -1175,24 +1301,30 @@ export function useCinemaStore() {
       const trimmed = name.trim();
       if (!trimmed) return;
       const clamped = Math.max(1, Math.min(100, Math.round(weight)));
-      if (!usingSupabase) {
+      const applyLocal = () => {
         setState((prev) => ({
           ...prev,
           criteria: [...prev.criteria, { id: createId('crit'), name: trimmed, weight: clamped }],
         }));
+      };
+      if (!usingSupabase || !supabase) {
+        applyLocal();
         return;
       }
 
-      if (supabase) {
-        await supabase.from('criteria').insert({
-          name: trimmed,
-          weight: clamped,
-          position: state.criteria.length,
-        });
-        await fetchSupabaseData(true);
+      const cloudUid = await ensureCloudWriteSession();
+      if (!cloudUid) {
+        applyLocal();
+        return;
       }
+      await supabase.from('criteria').insert({
+        name: trimmed,
+        weight: clamped,
+        position: state.criteria.length,
+      });
+      await fetchSupabaseData(true);
     },
-    [usingSupabase, fetchSupabaseData, state.criteria.length]
+    [usingSupabase, ensureCloudWriteSession, fetchSupabaseData, state.criteria.length]
   );
 
   const updateCriterion = useCallback(
@@ -1206,13 +1338,15 @@ export function useCinemaStore() {
       }));
 
       if (usingSupabase && supabase) {
+        const cloudUid = await ensureCloudWriteSession();
+        if (!cloudUid) return;
         await supabase
           .from('criteria')
           .update({ name: name.trim(), weight: clamped })
           .eq('id', id);
       }
     },
-    [usingSupabase]
+    [usingSupabase, ensureCloudWriteSession]
   );
 
   const deleteCriterion = useCallback(
@@ -1226,10 +1360,12 @@ export function useCinemaStore() {
       });
 
       if (usingSupabase && supabase) {
+        const cloudUid = await ensureCloudWriteSession();
+        if (!cloudUid) return;
         await supabase.from('criteria').delete().eq('id', id);
       }
     },
-    [usingSupabase]
+    [usingSupabase, ensureCloudWriteSession]
   );
 
   const resetCriteriaToDefault = useCallback(() => {
@@ -1255,6 +1391,8 @@ export function useCinemaStore() {
     authError,
     dbError,
     schemaNotReady,
+    cloudWriteNeedsAuth,
+    dismissCloudWriteNeedsAuth: () => setCloudWriteNeedsAuth(false),
     isSupabaseConfigured,
     usingSupabase,
     localPreviewMode,

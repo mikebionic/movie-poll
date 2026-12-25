@@ -16,7 +16,16 @@ import {
 } from 'lucide-react';
 import { COPY } from '../lib/i18n';
 import { DiscoveredMovie, discoverMoviesFromOpenDbs } from '../lib/movieDiscovery';
-import { Criterion, Language, Movie, MovieCollection, SortOption, ViewMode } from '../types';
+import {
+  Criterion,
+  Language,
+  Movie,
+  MovieCollection,
+  MovieRating,
+  SortOption,
+  UserProfile,
+  ViewMode,
+} from '../types';
 
 interface FilterToolbarProps {
   lang: Language;
@@ -28,6 +37,10 @@ interface FilterToolbarProps {
   viewMode: ViewMode;
   onViewModeChange: (mode: ViewMode) => void;
   criteria: Criterion[];
+  users: UserProfile[];
+  ratings: MovieRating[];
+  selectedRaterUserId: string | null;
+  onSelectRater: (userId: string | null) => void;
   existingMovies: Movie[];
   filteredCount: number;
   totalCount: number;
@@ -49,6 +62,10 @@ export const FilterToolbar: React.FC<FilterToolbarProps> = ({
   viewMode,
   onViewModeChange,
   criteria,
+  users,
+  ratings,
+  selectedRaterUserId,
+  onSelectRater,
   existingMovies,
   filteredCount,
   totalCount,
@@ -60,6 +77,16 @@ export const FilterToolbar: React.FC<FilterToolbarProps> = ({
   onCustomizeDiscovered,
 }) => {
   const t = COPY[lang].toolbar;
+
+  // Build list of members who have rated at least one movie
+  const raterCounts: Record<string, number> = {};
+  for (const r of ratings) {
+    raterCounts[r.userId] = (raterCounts[r.userId] || 0) + 1;
+  }
+  const activeRaters = users
+    .filter((u) => (raterCounts[u.id] || 0) > 0)
+    .map((u) => ({ user: u, count: raterCounts[u.id] || 0 }))
+    .sort((a, b) => b.count - a.count);
 
   const [discoveryOpen, setDiscoveryOpen] = useState(false);
   const [discovering, setDiscovering] = useState(false);
@@ -419,6 +446,18 @@ export const FilterToolbar: React.FC<FilterToolbarProps> = ({
               <option value="smart_score" className="bg-[#0F1522]">
                 {t.sortSmart}
               </option>
+              <option value="imdb_desc" className="bg-[#0F1522]">
+                {t.sortImdb}
+              </option>
+              {activeRaters.length > 0 && (
+                <optgroup label={t.sortByMember} className="bg-[#0F1522]">
+                  {activeRaters.map(({ user, count }) => (
+                    <option key={user.id} value={`user:${user.id}`} className="bg-[#0F1522]">
+                      {t.sortMemberPrefix} {user.name} ({count})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
               <optgroup label={t.sortByCriterion} className="bg-[#0F1522]">
                 {criteria.map((c) => (
                   <option key={c.id} value={`criterion:${c.id}`} className="bg-[#0F1522]">
@@ -456,6 +495,46 @@ export const FilterToolbar: React.FC<FilterToolbarProps> = ({
           )}
         </div>
       </div>
+
+      {/* Member ratings quick-filter bar */}
+      {activeRaters.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-[11px] font-medium text-white/50">{t.filterByPerson}</span>
+          <button
+            type="button"
+            onClick={() => onSelectRater(null)}
+            className={`rounded-xl border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+              selectedRaterUserId === null
+                ? 'border-[#0A84FF]/50 bg-[#0A84FF]/20 text-white'
+                : 'border-white/[0.1] bg-white/[0.04] text-white/65 hover:bg-white/[0.09] hover:text-white'
+            }`}
+          >
+            {t.allMembers}
+          </button>
+          {activeRaters.map(({ user, count }) => {
+            const active = selectedRaterUserId === user.id;
+            return (
+              <button
+                key={user.id}
+                type="button"
+                onClick={() => onSelectRater(active ? null : user.id)}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                  active
+                    ? 'border-[#5AC8FA]/60 bg-[#0A84FF]/25 text-white'
+                    : 'border-white/[0.1] bg-white/[0.04] text-white/75 hover:border-white/25 hover:bg-white/[0.09] hover:text-white'
+                }`}
+              >
+                <span
+                  className="h-2 w-2 rounded-full shrink-0"
+                  style={{ backgroundColor: user.color }}
+                />
+                <span>{user.name}</span>
+                <span className="font-mono text-[10px] text-white/50 tabular-nums">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {sortOption === 'manual' && (
         <div className="apple-glass-subtle flex items-center gap-2 rounded-2xl border-[#0A84FF]/30 px-4 py-2.5 text-xs text-white/80">

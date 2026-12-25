@@ -30,13 +30,16 @@ interface MovieCardProps {
   users: UserProfile[];
   currentUserId: string;
   breakdown: SmartScoreBreakdown;
+  movieRatings: MovieRating[];
   userRating?: MovieRating;
+  selectedRaterUserId?: string | null;
   isManualSort: boolean;
   isDragging?: boolean;
   isDragOver?: boolean;
   onOpenDetail: (movie: Movie, focusRating?: boolean) => void;
   onToggleWatched: (movieId: string) => void;
   onCategoryClick: (categoryId: string) => void;
+  onSelectRater?: (userId: string) => void;
   onDragStart: (movieId: string) => void;
   onDragOver: (e: React.DragEvent, movieId: string) => void;
   onDrop: (movieId: string) => void;
@@ -51,13 +54,16 @@ export const MovieCard: React.FC<MovieCardProps> = ({
   users,
   currentUserId,
   breakdown,
+  movieRatings,
   userRating,
+  selectedRaterUserId,
   isManualSort,
   isDragging = false,
   isDragOver = false,
   onOpenDetail,
   onToggleWatched,
   onCategoryClick,
+  onSelectRater,
   onDragStart,
   onDragOver,
   onDrop,
@@ -91,6 +97,30 @@ export const MovieCard: React.FC<MovieCardProps> = ({
       : null;
 
   const scoreValue = breakdown.smartScore;
+
+  const memberRatingsList = movieRatings
+    .map((r) => {
+      const user = users.find((u) => u.id === r.userId);
+      const score = computeSingleRatingWeightedScore(r.scores, criteria);
+      return {
+        rating: r,
+        user: user || {
+          id: r.userId,
+          name: 'Member',
+          initials: 'MB',
+          color: '#0A84FF',
+        },
+        score,
+      };
+    })
+    .filter((entry): entry is { rating: MovieRating; user: UserProfile; score: number } => entry.score !== null)
+    .sort((a, b) => {
+      if (selectedRaterUserId) {
+        if (a.user.id === selectedRaterUserId) return -1;
+        if (b.user.id === selectedRaterUserId) return 1;
+      }
+      return b.score - a.score;
+    });
 
   return (
     <article
@@ -204,12 +234,14 @@ export const MovieCard: React.FC<MovieCardProps> = ({
           )}
         </div>
 
-        {/* Bottom-left of poster: External rating & year */}
-        {hasPoster && (movie.year || movie.externalRating) && (
-          <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-white/85 drop-shadow">
-            <span>{movie.year || ''}</span>
+        {/* Bottom strip of poster: Year & exact IMDb / external rating (always visible) */}
+        {(movie.year || movie.externalRating) && (
+          <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-white/90 drop-shadow">
+            <span className="rounded-md bg-black/50 px-1.5 py-0.5 backdrop-blur-md">
+              {movie.year || '—'}
+            </span>
             {movie.externalRating && (
-              <span className="truncate text-[#5AC8FA]">
+              <span className="truncate rounded-md border border-[#FFD60A]/35 bg-black/65 px-2 py-0.5 font-semibold text-[#FFD60A] backdrop-blur-md">
                 {movie.externalRatingSource ? `${movie.externalRatingSource} ` : ''}
                 {movie.externalRating}
               </span>
@@ -258,6 +290,13 @@ export const MovieCard: React.FC<MovieCardProps> = ({
           )}
         </div>
 
+        {/* Concise English-first (or RU) description */}
+        {display.primaryDescription && (
+          <p className="mt-2 line-clamp-2 text-[11px] leading-relaxed text-white/55">
+            {display.primaryDescription}
+          </p>
+        )}
+
         {/* Unboxed category links separated cleanly */}
         {movieCategories.length > 0 && (
           <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
@@ -282,6 +321,45 @@ export const MovieCard: React.FC<MovieCardProps> = ({
             {movieCategories.length > 3 && (
               <span className="font-mono text-[10px] text-white/40">
                 +{movieCategories.length - 3}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Individual club member ratings (click a member to filter & sort by their ratings) */}
+        {memberRatingsList.length > 0 && (
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-white/[0.08] pt-2.5">
+            {memberRatingsList.slice(0, 4).map(({ user, score }) => {
+              const isHighlighted = selectedRaterUserId === user.id;
+              return (
+                <button
+                  key={user.id}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectRater?.(user.id);
+                  }}
+                  title={`${user.name}: ${score.toFixed(1)} / 5`}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-1.5 py-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                    isHighlighted
+                      ? 'border-[#5AC8FA]/65 bg-[#0A84FF]/25 text-white'
+                      : 'border-white/[0.1] bg-white/[0.04] text-white/80 hover:border-white/25 hover:bg-white/[0.1]'
+                  }`}
+                >
+                  <span
+                    className="h-2 w-2 rounded-full shrink-0"
+                    style={{ backgroundColor: user.color }}
+                  />
+                  <span className="max-w-[54px] truncate">{user.name}</span>
+                  <span className="font-mono font-bold tabular-nums text-[#5AC8FA]">
+                    {score.toFixed(1)}
+                  </span>
+                </button>
+              );
+            })}
+            {memberRatingsList.length > 4 && (
+              <span className="font-mono text-[10px] text-white/45">
+                +{memberRatingsList.length - 4}
               </span>
             )}
           </div>

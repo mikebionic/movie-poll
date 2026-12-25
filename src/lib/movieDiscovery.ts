@@ -562,16 +562,72 @@ async function searchTmdbBilingual(query: string): Promise<DiscoveredMovie[]> {
   }
 }
 
+interface ItunesMovieItem {
+  trackId?: number;
+  trackName?: string;
+  artistName?: string;
+  releaseDate?: string;
+  trackTimeMillis?: number;
+  primaryGenreName?: string;
+  artworkUrl100?: string;
+  longDescription?: string;
+  shortDescription?: string;
+  trackViewUrl?: string;
+}
+
+async function searchItunesMovies(query: string): Promise<DiscoveredMovie[]> {
+  try {
+    const params = new URLSearchParams({
+      term: query.trim(),
+      media: 'movie',
+      entity: 'movie',
+      limit: '5',
+      country: 'us',
+    });
+    const res = await fetch(`https://itunes.apple.com/search?${params.toString()}`);
+    if (!res.ok) return [];
+    const data = (await res.json()) as { results?: ItunesMovieItem[] };
+    return (data.results || [])
+      .filter((item) => Boolean(item.trackName))
+      .map((item): DiscoveredMovie => {
+        const year = item.releaseDate ? parseInt(item.releaseDate.slice(0, 4), 10) : undefined;
+        const runtimeMinutes = item.trackTimeMillis
+          ? Math.round(item.trackTimeMillis / 60000)
+          : undefined;
+        const posterUrl = item.artworkUrl100
+          ? item.artworkUrl100.replace(/100x100bb/g, '600x900bb')
+          : undefined;
+        return {
+          id: `itunes-${item.trackId || item.trackName}`,
+          title: item.trackName || 'Untitled',
+          originalTitle: item.trackName || undefined,
+          year: Number.isFinite(year) ? year : undefined,
+          runtimeMinutes: runtimeMinutes && runtimeMinutes > 0 ? runtimeMinutes : undefined,
+          director: item.artistName || undefined,
+          genres: item.primaryGenreName ? [item.primaryGenreName] : undefined,
+          posterUrl,
+          description: item.longDescription || item.shortDescription || '',
+          externalUrl: item.trackViewUrl || undefined,
+          mediaType: 'movie',
+          sourceLabel: 'Apple iTunes',
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
 /**
- * Searches open public movie databases (Wikidata + Wikipedia EN/RU + TVMaze,
+ * Searches open public movie databases (Wikidata + Wikipedia EN/RU + Apple iTunes + TVMaze,
  * plus optional TMDB if configured) and deduplicates by IMDb ID or normalized title+year.
  */
 export async function discoverMoviesFromOpenDbs(query: string): Promise<DiscoveredMovie[]> {
   const trimmed = query.trim();
   if (trimmed.length < 2) return [];
 
-  const [wdResults, tvResults, tmdbResults] = await Promise.all([
+  const [wdResults, itunesResults, tvResults, tmdbResults] = await Promise.all([
     searchWikidataAndWikipedia(trimmed),
+    searchItunesMovies(trimmed),
     searchTvMaze(trimmed),
     searchTmdbBilingual(trimmed),
   ]);
@@ -583,7 +639,6 @@ export async function discoverMoviesFromOpenDbs(query: string): Promise<Discover
     const imdbKey = item.imdbId ? `imdb:${item.imdbId}` : '';
     const titleKey = `t:${item.title.toLowerCase().trim()}:${item.year || ''}`;
     if ((imdbKey && seenKeys.has(imdbKey)) || seenKeys.has(titleKey)) {
-      // Merge useful fields (e.g. better poster, rating, Russian translation) into existing match
       const existing = combined.find(
         (m) =>
           (imdbKey && m.imdbId === item.imdbId) ||
@@ -591,10 +646,17 @@ export async function discoverMoviesFromOpenDbs(query: string): Promise<Discover
             `${item.title.toLowerCase().trim()}:${item.year || ''}`
       );
       if (existing) {
-        if (!existing.posterUrl && item.posterUrl) existing.posterUrl = item.posterUrl;
+        // Prefer high-res Apple/TMDB posters over Wikipedia thumbnails
+        if (
+          item.posterUrl &&
+          (!existing.posterUrl || existing.posterUrl.includes('wikimedia.org'))
+        ) {
+          existing.posterUrl = item.posterUrl;
+        }
         if (!existing.titleRu && item.titleRu) existing.titleRu = item.titleRu;
         if (!existing.descriptionRu && item.descriptionRu)
           existing.descriptionRu = item.descriptionRu;
+        if (!existing.description && item.description) existing.description = item.description;
         if (!existing.director && item.director) existing.director = item.director;
         if (!existing.externalRating && item.externalRating) {
           existing.externalRating = item.externalRating;
@@ -602,6 +664,7 @@ export async function discoverMoviesFromOpenDbs(query: string): Promise<Discover
         }
         if (!existing.runtimeMinutes && item.runtimeMinutes)
           existing.runtimeMinutes = item.runtimeMinutes;
+        if (!existing.imdbId && item.imdbId) existing.imdbId = item.imdbId;
       }
       return;
     }
@@ -610,7 +673,7 @@ export async function discoverMoviesFromOpenDbs(query: string): Promise<Discover
     combined.push(item);
   };
 
-  for (const item of [...tmdbResults, ...wdResults, ...tvResults]) {
+  for (const item of [...tmdbResults, ...itunesResults, ...wdResults, ...tvResults]) {
     pushUnique(item);
   }
 
