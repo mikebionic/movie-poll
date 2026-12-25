@@ -5,8 +5,10 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Database,
   ExternalLink,
   Film,
@@ -19,6 +21,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import schemaSql from '../supabase_schema.sql?raw';
 import { AddMovieModal } from './components/AddMovieModal';
 import { AuthModal } from './components/AuthModal';
 import { CriteriaManager } from './components/CriteriaManager';
@@ -126,10 +129,31 @@ export default function App() {
   const [prefillDiscovered, setPrefillDiscovered] = useState<DiscoveredMovie | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [schemaBannerDismissed, setSchemaBannerDismissed] = useState(false);
+  const [sqlCopied, setSqlCopied] = useState(false);
   const [activeMovieState, setActiveMovieState] = useState<{
     movieId: string;
     focusRating: boolean;
   } | null>(null);
+
+  const handleCopySchemaSql = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(schemaSql);
+      setSqlCopied(true);
+      window.setTimeout(() => setSqlCopied(false), 2600);
+    } catch {
+      // fallback if clipboard blocked in iframe
+      const textarea = document.createElement('textarea');
+      textarea.value = schemaSql;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+      setSqlCopied(true);
+      window.setTimeout(() => setSqlCopied(false), 2600);
+    }
+  }, []);
 
   // Drag-and-Drop state
   const [draggedMovieId, setDraggedMovieId] = useState<string | null>(null);
@@ -520,7 +544,7 @@ export default function App() {
         currentUser={currentUser}
         onSelectUser={setCurrentUserId}
         onUpdateDisplayName={updateDisplayName}
-        isSupabaseConfigured={usingSupabase}
+        isSupabaseConfigured={isSupabaseConfigured && !localPreviewMode}
         supabaseAuthenticated={supabaseAuthenticated}
         onOpenAuthModal={() => setAuthModalOpen(true)}
         onSignOut={signOut}
@@ -609,12 +633,24 @@ export default function App() {
                 <Database className="h-4 w-4 shrink-0 text-[#5AC8FA]" />
                 <span className="leading-snug">{t.app.localReadyBanner}</span>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleCopySchemaSql}
+                  className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 font-semibold transition-colors cursor-pointer ${
+                    sqlCopied
+                      ? 'border-[#30D158]/50 bg-[#30D158]/20 text-[#98F5B1]'
+                      : 'border-[#5AC8FA]/40 bg-[#0A84FF]/25 text-white hover:bg-[#0A84FF]/40'
+                  }`}
+                >
+                  {sqlCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  <span>{sqlCopied ? t.app.sqlCopied : t.app.copySql}</span>
+                </button>
                 <a
                   href="https://supabase.com/dashboard/project/cukjfhwucrkctalwiaxi/sql/new"
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 rounded-xl border border-[#5AC8FA]/35 bg-[#0A84FF]/20 px-2.5 py-1 font-semibold text-white hover:bg-[#0A84FF]/35"
+                  className="inline-flex items-center gap-1 rounded-xl border border-white/[0.16] bg-white/[0.08] px-2.5 py-1 font-semibold text-white hover:bg-white/[0.15]"
                 >
                   <span>SQL Editor</span>
                   <ExternalLink className="h-3 w-3" />
@@ -740,7 +776,10 @@ export default function App() {
                       <button
                         type="button"
                         disabled={seedingCloud}
-                        onClick={seedStarterCatalogToSupabase}
+                        onClick={async () => {
+                          const ok = await seedStarterCatalogToSupabase();
+                          if (!ok) setAuthModalOpen(true);
+                        }}
                         className="inline-flex items-center gap-1.5 rounded-2xl bg-[#0A84FF] px-4 py-2 text-xs font-semibold text-white hover:bg-[#2997FF] disabled:opacity-60 cursor-pointer"
                       >
                         {seedingCloud ? (

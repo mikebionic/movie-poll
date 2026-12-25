@@ -139,7 +139,7 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* Zone 3: Account + Primary Action */}
         <div className="flex items-center gap-2.5 shrink-0">
-          {!isSupabaseConfigured ? (
+          {!isSupabaseConfigured && users.length > 0 ? (
             <div className="relative" ref={menuRef}>
               <button
                 type="button"

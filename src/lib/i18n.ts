@@ -297,6 +297,8 @@ export const COPY = {
         'Using instant local library. Run supabase_schema.sql in Supabase to enable live shared sync.',
       syncNeedsSignInBanner:
         'Saved locally in this browser. Sign in with Google, Email, or enable Anonymous Sign-Ins to sync changes to the shared club.',
+      copySql: 'Copy SQL',
+      sqlCopied: 'SQL Copied!',
       dismiss: 'Hide',
     },
   },
@@ -541,6 +543,8 @@ export const COPY = {
         'Медиатека открыта в локальном режиме. Выполните supabase_schema.sql в Supabase, чтобы включить общую синхронизацию.',
       syncNeedsSignInBanner:
         'Изменения сохранены локально. Войдите через Google / Email или включите Anonymous Sign-Ins в Supabase для общей синхронизации.',
+      copySql: 'Копировать SQL',
+      sqlCopied: 'SQL скопирован!',
       dismiss: 'Скрыть',
     },
   },

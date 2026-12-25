@@ -1,11 +1,6 @@
 import { AppState, Category, Criterion, MediaType, Movie, MovieCollection, MovieRating, UserProfile } from '../types';
 
-export const SEED_USERS: UserProfile[] = [
-  { id: 'u-alex', name: 'Alex', initials: 'AL', color: '#0A84FF' },
-  { id: 'u-maria', name: 'Maria', initials: 'MR', color: '#FF375F' },
-  { id: 'u-dmitry', name: 'Dmitry', initials: 'DM', color: '#5AC8FA' },
-  { id: 'u-elena', name: 'Elena', initials: 'EL', color: '#BF5AF2' },
-];
+export const SEED_USERS: UserProfile[] = [];
 
 export const SEED_CRITERIA: Criterion[] = [
   { id: 'crit-plot', name: 'Story & Plot', weight: 35 },
@@ -4254,98 +4249,11 @@ const RAW_MOVIES: RawSeedMovie[] = [
   }
 ];
 
-const SAMPLE_COMMENTS: Record<string, string[]> = {
-  masterpiece: [
-    'Absolute masterpiece — the ending stays with you for days.',
-    'Rewatched three times and still discovering new details.',
-    'Score, editing, and performances lock together flawlessly.',
-    'Essential cinema. Worth watching on the biggest screen possible.',
-    'Leaves you sitting in silence through the entire credits.',
-  ],
-  great: [
-    'Grips you from the opening frame and never lets go.',
-    'Incredible atmosphere and razor-sharp dialogue.',
-    'Unforgettable watch — easily one of the strongest picks in the club.',
-    'Stylish direction and powerhouse acting throughout.',
-  ],
-  cult: [
-    'Not for everyone, but sparks the best late-night debates.',
-    'Hypnotic visual style unlike anything else.',
-    'Pure auteur filmmaking with its own unmistakable rhythm.',
-  ],
-  good: [
-    'Warm, effortless watch that hits the spot on a weekend night.',
-    'Great nostalgia and memorable chemistry between the leads.',
-    'Entertaining, smart, and easy to recommend to friends.',
-  ],
-};
-
-function seededRandom(seed: number): () => number {
-  let x = seed >>> 0;
-  return () => {
-    x = (x * 1664525 + 1013904223) >>> 0;
-    return x / 4294967296;
-  };
-}
-
 function buildSeedState(): AppState {
-  const rand = seededRandom(20261226);
   const movies: Movie[] = [];
   const ratings: MovieRating[] = [];
-  const allUserIds = SEED_USERS.map((u) => u.id);
 
   RAW_MOVIES.forEach((raw, idx) => {
-    const tier = raw.qualityTier || 'great';
-    const isUpcoming = (raw.year ?? 2000) >= 2026;
-
-    // Seed clean club member ratings on top curated titles so individual member ratings
-    // and per-person sorting work immediately in local preview, while keeping watchedBy empty.
-    const shouldSeedVotes = !isUpcoming && idx < 42;
-    const numVotes = shouldSeedVotes ? 2 + Math.floor(rand() * 3) : 0; // 2 to 4 votes
-    const shuffledUsers = [...allUserIds].sort(() => rand() - 0.5).slice(0, numVotes);
-
-    const baseScore =
-      tier === 'masterpiece'
-        ? 4.6
-        : tier === 'great'
-        ? 4.15
-        : tier === 'cult'
-        ? 4.3
-        : 3.7;
-
-    const clampScore = (v: number) => Math.max(1, Math.min(5, Math.round(v)));
-
-    shuffledUsers.forEach((userId, rIdx) => {
-      const userBias = (rand() - 0.45) * 0.9;
-      const plot = clampScore(baseScore + userBias + (rand() - 0.5) * 0.8);
-      const vibe = clampScore(baseScore + userBias + (rand() - 0.45) * 0.9);
-      const acting = clampScore(baseScore + userBias + (rand() - 0.5) * 0.8);
-      const emotion = clampScore(baseScore + userBias + (rand() - 0.5) * 1.0);
-
-      const commentPool = SAMPLE_COMMENTS[tier];
-      const comment =
-        rIdx === 0 || rand() > 0.45
-          ? commentPool[(idx + rIdx) % commentPool.length]
-          : '';
-
-      const daysAgo = 2 + ((idx * 3 + rIdx * 7) % 90);
-      const date = new Date(Date.now() - daysAgo * 86400000).toISOString();
-
-      ratings.push({
-        id: `rat-${raw.id}-${userId}`,
-        movieId: raw.id,
-        userId,
-        scores: {
-          'crit-plot': plot,
-          'crit-vibe': vibe,
-          'crit-acting': acting,
-          'crit-emotion': emotion,
-        },
-        comment,
-        updatedAt: date,
-      });
-    });
-
     movies.push({
       id: raw.id,
       title: raw.title,

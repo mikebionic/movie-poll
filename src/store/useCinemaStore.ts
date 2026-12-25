@@ -12,8 +12,8 @@ import {
   UserProfile,
 } from '../types';
 
-const STORAGE_KEY = 'cinemapoll_state_v2';
-const USER_STORAGE_KEY = 'cinemapoll_active_user_v2';
+const STORAGE_KEY = 'cinemapoll_state_v3';
+const USER_STORAGE_KEY = 'cinemapoll_active_user_v3';
 const GUEST_NAME_KEY = 'cinemapoll_guest_name_v1';
 
 function createId(prefix: string): string {
@@ -39,7 +39,7 @@ function loadLocalState(): AppState {
       return INITIAL_SEED_STATE;
     }
     return {
-      users: parsed.users?.length ? parsed.users : INITIAL_SEED_STATE.users,
+      users: Array.isArray(parsed.users) ? parsed.users : [],
       categories: parsed.categories,
       criteria: parsed.criteria?.length ? parsed.criteria : INITIAL_SEED_STATE.criteria,
       movies: parsed.movies,
@@ -130,13 +130,11 @@ export function useCinemaStore() {
   const [currentUserId, setCurrentUserId] = useState<string>(() => {
     try {
       const saved = localStorage.getItem(USER_STORAGE_KEY);
-      if (saved && INITIAL_SEED_STATE.users.some((u) => u.id === saved)) {
-        return saved;
-      }
+      if (saved) return saved;
     } catch {
       // ignore storage errors
     }
-    return INITIAL_SEED_STATE.users[0].id;
+    return '';
   });
 
   const [authUserMeta, setAuthUserMeta] = useState<{
@@ -159,11 +157,6 @@ export function useCinemaStore() {
   const enterLocalPreview = useCallback(() => {
     setLocalPreviewMode(true);
     setState(loadLocalState());
-    setCurrentUserId((prev) =>
-      INITIAL_SEED_STATE.users.some((u) => u.id === prev)
-        ? prev
-        : INITIAL_SEED_STATE.users[0].id
-    );
     setLoading(false);
   }, []);
 
@@ -229,11 +222,6 @@ export function useCinemaStore() {
         if (isMissingTableError(firstError) || isPermissionDeniedError(firstError)) {
           setSchemaNotReady(true);
           setState(loadLocalState());
-          setCurrentUserId((prev) =>
-            INITIAL_SEED_STATE.users.some((u) => u.id === prev)
-              ? prev
-              : INITIAL_SEED_STATE.users[0].id
-          );
         } else {
           setDbError(firstError.message);
         }
@@ -744,15 +732,14 @@ export function useCinemaStore() {
   }, []);
 
   // Seed starter movie list into an empty hosted Supabase project
-  const seedStarterCatalogToSupabase = useCallback(async () => {
-    if (!usingSupabase || !supabase) return;
+  const seedStarterCatalogToSupabase = useCallback(async (): Promise<boolean> => {
+    if (!usingSupabase || !supabase) return false;
     setSeedingCloud(true);
     setDbError(null);
     try {
       const uid = await ensureCloudWriteSession();
       if (!uid) {
-        setState(INITIAL_SEED_STATE);
-        return;
+        return false;
       }
       const catRows = INITIAL_SEED_STATE.categories.map((c) => ({
         name: c.name,
@@ -796,7 +783,7 @@ export function useCinemaStore() {
 
       if (moviesErr) {
         setDbError(moviesErr.message);
-        return;
+        return false;
       }
 
       const movieIdMap: Record<string, string> = {};
@@ -819,8 +806,10 @@ export function useCinemaStore() {
       }
 
       await fetchSupabaseData();
+      return true;
     } catch (err) {
       setDbError(err instanceof Error ? err.message : 'Failed to import starter catalog');
+      return false;
     } finally {
       setSeedingCloud(false);
     }
@@ -926,8 +915,12 @@ export function useCinemaStore() {
             : m
         );
 
+        const hasUser = prev.users.some((u) => u.id === uid);
+        const updatedUsers = hasUser ? prev.users : [...prev.users, currentUser];
+
         return {
           ...prev,
+          users: updatedUsers,
           ratings: updatedRatings,
           movies: updatedMovies,
         };
@@ -951,7 +944,7 @@ export function useCinemaStore() {
           .upsert({ movie_id: movieId, user_id: cloudUid }, { onConflict: 'movie_id,user_id' });
       }
     },
-    [currentUser.id, usingSupabase, ensureCloudWriteSession]
+    [currentUser, usingSupabase, ensureCloudWriteSession]
   );
 
   const deleteRating = useCallback(
@@ -1379,7 +1372,7 @@ export function useCinemaStore() {
     if (usingSupabase) return;
     localStorage.removeItem(STORAGE_KEY);
     setState(INITIAL_SEED_STATE);
-    setCurrentUserId(INITIAL_SEED_STATE.users[0].id);
+    setCurrentUserId('');
   }, [usingSupabase]);
 
   return {
