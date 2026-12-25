@@ -1,0 +1,1291 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { INITIAL_SEED_STATE, SEED_CRITERIA } from '../data/seedData';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import {
+  AppState,
+  Category,
+  Criterion,
+  MediaType,
+  Movie,
+  MovieCollection,
+  MovieRating,
+  UserProfile,
+} from '../types';
+
+const STORAGE_KEY = 'kinoklub_app_state_v1';
+const USER_STORAGE_KEY = 'kinoklub_active_user_v1';
+
+function createId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '??';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[1][0]).toUpperCase();
+}
+
+function loadLocalState(): AppState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return INITIAL_SEED_STATE;
+    const parsed = JSON.parse(raw) as Partial<AppState>;
+    if (!Array.isArray(parsed.movies) || !Array.isArray(parsed.categories)) {
+      return INITIAL_SEED_STATE;
+    }
+    return {
+      users: parsed.users?.length ? parsed.users : INITIAL_SEED_STATE.users,
+      categories: parsed.categories,
+      criteria: parsed.criteria?.length ? parsed.criteria : INITIAL_SEED_STATE.criteria,
+      movies: parsed.movies,
+      ratings: Array.isArray(parsed.ratings) ? parsed.ratings : [],
+      collections: Array.isArray(parsed.collections) ? parsed.collections : [],
+    };
+  } catch {
+    return INITIAL_SEED_STATE;
+  }
+}
+
+function isMissingTableError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  return (
+    error.code === 'PGRST205' ||
+    error.code === '42P01' ||
+    (error.message || '').includes('Could not find the table') ||
+    (error.message || '').includes('does not exist')
+  );
+}
+
+const AVATAR_PALETTE = ['#0A84FF', '#30D158', '#BF5AF2', '#FF375F', '#5AC8FA', '#FF9F0A'];
+
+function pickAvatarColor(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return AVATAR_PALETTE[hash % AVATAR_PALETTE.length];
+}
+
+export interface NewMoviePayload {
+  title: string;
+  titleRu?: string;
+  originalTitle?: string;
+  year?: number;
+  runtimeMinutes?: number;
+  director?: string;
+  externalRating?: string;
+  externalRatingSource?: string;
+  imdbId?: string;
+  genres?: string[];
+  posterUrl?: string;
+  description: string;
+  descriptionRu?: string;
+  externalUrl?: string;
+  mediaType: MediaType;
+  note?: string;
+  categoryIds: string[];
+  collectionIds?: string[];
+}
+
+export interface AuthActionResult {
+  ok: boolean;
+  error?: string;
+  needsEmailConfirmation?: boolean;
+  code?: 'anon_disabled' | 'google_disabled';
+}
+
+export function useCinemaStore() {
+  const [localPreviewMode, setLocalPreviewMode] = useState<boolean>(!isSupabaseConfigured);
+  const usingSupabase = isSupabaseConfigured && !localPreviewMode;
+
+  const [state, setState] = useState<AppState>(() =>
+    isSupabaseConfigured
+      ? {
+          users: [],
+          categories: [],
+          criteria: SEED_CRITERIA,
+          movies: [],
+          ratings: [],
+          collections: [],
+        }
+      : loadLocalState()
+  );
+
+  const [currentUserId, setCurrentUserId] = useState<string>(() => {
+    if (isSupabaseConfigured) return '';
+    try {
+      const saved = localStorage.getItem(USER_STORAGE_KEY);
+      if (saved && INITIAL_SEED_STATE.users.some((u) => u.id === saved)) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return INITIAL_SEED_STATE.users[0].id;
+  });
+
+  const [authUserMeta, setAuthUserMeta] = useState<{
+    name: string;
+    color: string;
+    email?: string;
+    isAnonymous?: boolean;
+  } | null>(null);
+  const [loading, setLoading] = useState<boolean>(isSupabaseConfigured);
+  const [seedingCloud, setSeedingCloud] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [dbError, setDbError] = useState<string | null>(null);
+  const [schemaNotReady, setSchemaNotReady] = useState<boolean>(false);
+  const [supabaseAuthenticated, setSupabaseAuthenticated] = useState<boolean>(false);
+  const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
+
+  const resyncTimerRef = useRef<number | null>(null);
+
+  // Switch between local demo preview and hosted Supabase cleanly
+  const enterLocalPreview = useCallback(() => {
+    setLocalPreviewMode(true);
+    setState(loadLocalState());
+    setCurrentUserId((prev) =>
+      INITIAL_SEED_STATE.users.some((u) => u.id === prev)
+        ? prev
+        : INITIAL_SEED_STATE.users[0].id
+    );
+    setLoading(false);
+  }, []);
+
+  const exitLocalPreview = useCallback(() => {
+    if (!isSupabaseConfigured) return;
+    setLocalPreviewMode(false);
+  }, []);
+
+  // Persist local mode state to localStorage
+  useEffect(() => {
+    if (usingSupabase) return;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // ignore quota errors
+    }
+  }, [state, usingSupabase]);
+
+  useEffect(() => {
+    if (usingSupabase || !currentUserId) return;
+    try {
+      localStorage.setItem(USER_STORAGE_KEY, currentUserId);
+    } catch {
+      // ignore
+    }
+  }, [currentUserId, usingSupabase]);
+
+  // Fetch data from Supabase when configured and signed in
+  const fetchSupabaseData = useCallback(async (silent = false) => {
+    if (!supabase) return;
+    if (!silent) setLoading(true);
+    setDbError(null);
+
+    try {
+      const [
+        profilesRes,
+        categoriesRes,
+        criteriaRes,
+        moviesRes,
+        ratingsRes,
+        watchedRes,
+        collectionsRes,
+      ] = await Promise.all([
+        supabase.from('profiles').select('*'),
+        supabase.from('categories').select('*').order('created_at', { ascending: true }),
+        supabase.from('criteria').select('*').order('position', { ascending: true }),
+        supabase.from('movies').select('*').order('manual_order', { ascending: true }),
+        supabase.from('ratings').select('*'),
+        supabase.from('watched').select('*'),
+        supabase.from('collections').select('*').order('created_at', { ascending: true }),
+      ]);
+
+      const firstError =
+        moviesRes.error ||
+        categoriesRes.error ||
+        criteriaRes.error ||
+        profilesRes.error ||
+        ratingsRes.error ||
+        watchedRes.error ||
+        collectionsRes.error;
+
+      if (firstError) {
+        if (isMissingTableError(firstError)) {
+          setSchemaNotReady(true);
+        } else {
+          setDbError(firstError.message);
+        }
+        return;
+      }
+
+      setSchemaNotReady(false);
+
+      const watchedMap: Record<string, string[]> = {};
+      for (const w of watchedRes.data || []) {
+        if (!watchedMap[w.movie_id]) watchedMap[w.movie_id] = [];
+        if (!watchedMap[w.movie_id].includes(w.user_id)) {
+          watchedMap[w.movie_id].push(w.user_id);
+        }
+      }
+
+      const mappedUsers: UserProfile[] = (profilesRes.data || []).map((p) => ({
+        id: p.id,
+        name: p.display_name,
+        initials: getInitials(p.display_name),
+        color: p.avatar_color || '#F59E0B',
+      }));
+
+      const mappedCategories: Category[] = (categoriesRes.data || []).map((c) => ({
+        id: c.id,
+        name: c.name,
+        color: c.color,
+      }));
+
+      const mappedCriteria: Criterion[] =
+        criteriaRes.data && criteriaRes.data.length > 0
+          ? criteriaRes.data.map((c) => ({ id: c.id, name: c.name, weight: c.weight }))
+          : SEED_CRITERIA;
+
+      const mappedMovies: Movie[] = (moviesRes.data || []).map((m) => ({
+        id: m.id,
+        title: m.title,
+        titleRu: m.title_ru || undefined,
+        originalTitle: m.original_title || undefined,
+        year: m.year || undefined,
+        runtimeMinutes: m.runtime_minutes || undefined,
+        director: m.director || undefined,
+        externalRating: m.external_rating || undefined,
+        externalRatingSource: m.external_rating_source || undefined,
+        imdbId: m.imdb_id || undefined,
+        genres: Array.isArray(m.genres) ? m.genres : undefined,
+        posterUrl: m.poster_url || undefined,
+        description: m.description || '',
+        descriptionRu: m.description_ru || undefined,
+        externalUrl: m.external_url || undefined,
+        mediaType: (m.media_type as MediaType) || 'movie',
+        note: m.note || undefined,
+        categoryIds: Array.isArray(m.category_ids) ? m.category_ids : [],
+        watchedBy: watchedMap[m.id] || [],
+        manualOrder: m.manual_order ?? 0,
+        createdAt: m.created_at,
+      }));
+
+      const mappedRatings: MovieRating[] = (ratingsRes.data || []).map((r) => ({
+        id: r.id,
+        movieId: r.movie_id,
+        userId: r.user_id,
+        scores: r.scores || {},
+        comment: r.comment || '',
+        updatedAt: r.updated_at,
+      }));
+
+      const mappedCollections: MovieCollection[] = (collectionsRes.data || []).map((col) => ({
+        id: col.id,
+        name: col.name,
+        description: col.description || '',
+        movieIds: Array.isArray(col.movie_ids) ? col.movie_ids : [],
+      }));
+
+      setState({
+        users: mappedUsers,
+        categories: mappedCategories,
+        criteria: mappedCriteria,
+        movies: mappedMovies,
+        ratings: mappedRatings,
+        collections: mappedCollections,
+      });
+    } catch (err) {
+      setDbError(err instanceof Error ? err.message : 'Ошибка подключения к Supabase');
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
+
+  // Ensure signed-in user (Google, Anonymous, or Email) has a profile row in public.profiles
+  const ensureUserProfile = useCallback(
+    async (user: {
+      id: string;
+      email?: string;
+      is_anonymous?: boolean;
+      user_metadata?: Record<string, unknown>;
+    }) => {
+      if (!supabase) return;
+      const meta = user.user_metadata || {};
+      const displayName =
+        (typeof meta.display_name === 'string' && meta.display_name.trim()) ||
+        (typeof meta.full_name === 'string' && meta.full_name.trim()) ||
+        (typeof meta.name === 'string' && meta.name.trim()) ||
+        (user.email ? user.email.split('@')[0] : 'Guest');
+      const avatarColor =
+        (typeof meta.avatar_color === 'string' && meta.avatar_color) ||
+        pickAvatarColor(displayName + user.id);
+      const isAnonymous = Boolean(user.is_anonymous || meta.is_anonymous_guest);
+
+      setAuthUserMeta({ name: displayName, color: avatarColor, email: user.email, isAnonymous });
+
+      await supabase.from('profiles').upsert(
+        {
+          id: user.id,
+          display_name: displayName,
+          avatar_color: avatarColor,
+        },
+        { onConflict: 'id' }
+      );
+    },
+    []
+  );
+
+  // Supabase Auth session listener
+  useEffect(() => {
+    if (!usingSupabase || !supabase) return;
+
+    let active = true;
+
+    supabase.auth.getSession().then(async ({ data }) => {
+      if (!active) return;
+      const sessionUser = data.session?.user;
+      const uid = sessionUser?.id || '';
+      setCurrentUserId(uid);
+      setSupabaseAuthenticated(Boolean(uid));
+      if (sessionUser) {
+        await ensureUserProfile(sessionUser);
+        await fetchSupabaseData();
+      } else {
+        setLoading(false);
+      }
+    });
+
+    const { data: sub } = supabase.auth.onAuthStateChange(async (_event, session) => {
+      if (!active) return;
+      const sessionUser = session?.user;
+      const uid = sessionUser?.id || '';
+      setCurrentUserId(uid);
+      setSupabaseAuthenticated(Boolean(uid));
+      if (sessionUser) {
+        await ensureUserProfile(sessionUser);
+        await fetchSupabaseData();
+      } else {
+        setAuthUserMeta(null);
+        setSchemaNotReady(false);
+        setLoading(false);
+      }
+    });
+
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
+  }, [usingSupabase, ensureUserProfile, fetchSupabaseData]);
+
+  // Supabase Realtime (postgres_changes) subscription across all collaborative tables
+  useEffect(() => {
+    if (!usingSupabase || !supabase || !supabaseAuthenticated || schemaNotReady) {
+      setRealtimeConnected(false);
+      return;
+    }
+
+    const scheduleSilentSync = () => {
+      if (resyncTimerRef.current) {
+        window.clearTimeout(resyncTimerRef.current);
+      }
+      resyncTimerRef.current = window.setTimeout(() => {
+        fetchSupabaseData(true);
+      }, 150);
+    };
+
+    const channel = supabase
+      .channel('kinoklub-live')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'ratings' },
+        (payload) => {
+          if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            const row = payload.new as {
+              id: string;
+              movie_id: string;
+              user_id: string;
+              scores: Record<string, number>;
+              comment: string;
+              updated_at: string;
+            };
+            const mapped: MovieRating = {
+              id: row.id,
+              movieId: row.movie_id,
+              userId: row.user_id,
+              scores: row.scores || {},
+              comment: row.comment || '',
+              updatedAt: row.updated_at,
+            };
+            setState((prev) => {
+              const exists = prev.ratings.some(
+                (r) =>
+                  r.id === mapped.id ||
+                  (r.movieId === mapped.movieId && r.userId === mapped.userId)
+              );
+              return {
+                ...prev,
+                ratings: exists
+                  ? prev.ratings.map((r) =>
+                      r.id === mapped.id ||
+                      (r.movieId === mapped.movieId && r.userId === mapped.userId)
+                        ? mapped
+                        : r
+                    )
+                  : [...prev.ratings, mapped],
+              };
+            });
+          } else if (payload.eventType === 'DELETE') {
+            const oldRow = payload.old as { id?: string; movie_id?: string; user_id?: string };
+            setState((prev) => ({
+              ...prev,
+              ratings: prev.ratings.filter(
+                (r) =>
+                  r.id !== oldRow.id &&
+                  !(
+                    oldRow.movie_id &&
+                    oldRow.user_id &&
+                    r.movieId === oldRow.movie_id &&
+                    r.userId === oldRow.user_id
+                  )
+              ),
+            }));
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'watched' },
+        (payload) => {
+          if (payload.eventType === 'INSERT') {
+            const row = payload.new as { movie_id: string; user_id: string };
+            setState((prev) => ({
+              ...prev,
+              movies: prev.movies.map((m) =>
+                m.id === row.movie_id && !m.watchedBy.includes(row.user_id)
+                  ? { ...m, watchedBy: [...m.watchedBy, row.user_id] }
+                  : m
+              ),
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const oldRow = payload.old as { movie_id?: string; user_id?: string };
+            if (oldRow.movie_id && oldRow.user_id) {
+              setState((prev) => ({
+                ...prev,
+                movies: prev.movies.map((m) =>
+                  m.id === oldRow.movie_id
+                    ? { ...m, watchedBy: m.watchedBy.filter((uid) => uid !== oldRow.user_id) }
+                    : m
+                ),
+              }));
+            } else {
+              scheduleSilentSync();
+            }
+          }
+        }
+      )
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'movies' }, scheduleSilentSync)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'categories' },
+        scheduleSilentSync
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'collections' },
+        scheduleSilentSync
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'criteria' },
+        scheduleSilentSync
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'profiles' },
+        scheduleSilentSync
+      )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          setRealtimeConnected(true);
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          setRealtimeConnected(false);
+        }
+      });
+
+    return () => {
+      if (resyncTimerRef.current) {
+        window.clearTimeout(resyncTimerRef.current);
+      }
+      supabase?.removeChannel(channel);
+      setRealtimeConnected(false);
+    };
+  }, [usingSupabase, supabaseAuthenticated, schemaNotReady, fetchSupabaseData]);
+
+  // Supabase Auth helpers: Anonymous (Name-only), Google OAuth, Email/Password, Display Name update
+  const signInAnonymously = useCallback(async (displayName: string): Promise<AuthActionResult> => {
+    if (!supabase) return { ok: false, error: 'Supabase is not configured' };
+    const cleanName = displayName.trim();
+    if (!cleanName) return { ok: false, error: 'Please enter your name' };
+    setAuthError(null);
+
+    const avatarColor = pickAvatarColor(cleanName);
+    const { data, error } = await supabase.auth.signInAnonymously({
+      options: {
+        data: {
+          display_name: cleanName,
+          avatar_color: avatarColor,
+          is_anonymous_guest: true,
+        },
+      },
+    });
+
+    if (error) {
+      const lower = error.message.toLowerCase();
+      const isDisabled = lower.includes('anonymous') && lower.includes('disabled');
+      setAuthError(error.message);
+      return {
+        ok: false,
+        error: error.message,
+        code: isDisabled ? 'anon_disabled' : undefined,
+      };
+    }
+
+    if (data.user) {
+      setAuthUserMeta({ name: cleanName, color: avatarColor, isAnonymous: true });
+      await supabase.from('profiles').upsert(
+        {
+          id: data.user.id,
+          display_name: cleanName,
+          avatar_color: avatarColor,
+        },
+        { onConflict: 'id' }
+      );
+    }
+
+    setLocalPreviewMode(false);
+    return { ok: true };
+  }, []);
+
+  const signInWithGoogle = useCallback(async (): Promise<AuthActionResult> => {
+    if (!supabase) return { ok: false, error: 'Supabase is not configured' };
+    setAuthError(null);
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo: `${window.location.origin}${window.location.pathname}`,
+      },
+    });
+    if (error) {
+      const lower = error.message.toLowerCase();
+      const isDisabled = lower.includes('provider') || lower.includes('unsupported');
+      setAuthError(error.message);
+      return {
+        ok: false,
+        error: error.message,
+        code: isDisabled ? 'google_disabled' : undefined,
+      };
+    }
+    return { ok: true };
+  }, []);
+
+  const updateDisplayName = useCallback(
+    async (newName: string) => {
+      const clean = newName.trim();
+      if (!clean) return;
+      if (!usingSupabase) {
+        setState((prev) => ({
+          ...prev,
+          users: prev.users.map((u) =>
+            u.id === currentUserId ? { ...u, name: clean, initials: getInitials(clean) } : u
+          ),
+        }));
+        return;
+      }
+      if (!supabase || !currentUserId) return;
+      setAuthUserMeta((prev) => (prev ? { ...prev, name: clean } : prev));
+      setState((prev) => ({
+        ...prev,
+        users: prev.users.map((u) =>
+          u.id === currentUserId ? { ...u, name: clean, initials: getInitials(clean) } : u
+        ),
+      }));
+      await Promise.all([
+        supabase.auth.updateUser({ data: { display_name: clean } }),
+        supabase.from('profiles').update({ display_name: clean }).eq('id', currentUserId),
+      ]);
+    },
+    [usingSupabase, currentUserId]
+  );
+
+  const signInWithEmail = useCallback(
+    async (email: string, password: string): Promise<AuthActionResult> => {
+      if (!supabase) return { ok: false, error: 'Supabase is not configured' };
+      setAuthError(null);
+      const { error } = await supabase.auth.signInWithPassword({ email, password });
+      if (error) {
+        setAuthError(error.message);
+        return { ok: false, error: error.message };
+      }
+      setLocalPreviewMode(false);
+      return { ok: true };
+    },
+    []
+  );
+
+  const signUpWithEmail = useCallback(
+    async (
+      email: string,
+      password: string,
+      displayName: string
+    ): Promise<AuthActionResult> => {
+      if (!supabase) return { ok: false, error: 'Supabase is not configured' };
+      setAuthError(null);
+      const avatarColor = pickAvatarColor(displayName || email);
+      const { data, error } = await supabase.auth.signUp({
+        email,
+        password,
+        options: {
+          data: { display_name: displayName, avatar_color: avatarColor },
+        },
+      });
+      if (error) {
+        setAuthError(error.message);
+        return { ok: false, error: error.message };
+      }
+      setLocalPreviewMode(false);
+      const needsEmailConfirmation = !data.session;
+      return { ok: true, needsEmailConfirmation };
+    },
+    []
+  );
+
+  const signOut = useCallback(async () => {
+    if (!supabase) return;
+    await supabase.auth.signOut();
+  }, []);
+
+  // Seed starter movie list into an empty hosted Supabase project
+  const seedStarterCatalogToSupabase = useCallback(async () => {
+    if (!usingSupabase || !supabase || !currentUserId) return;
+    setSeedingCloud(true);
+    setDbError(null);
+    try {
+      const catRows = INITIAL_SEED_STATE.categories.map((c) => ({
+        name: c.name,
+        color: c.color,
+        created_by: currentUserId,
+      }));
+      await supabase.from('categories').upsert(catRows, { onConflict: 'name' });
+      const { data: savedCats } = await supabase.from('categories').select('id, name');
+      const catIdMap: Record<string, string> = {};
+      for (const seedCat of INITIAL_SEED_STATE.categories) {
+        const match = (savedCats || []).find((row) => row.name === seedCat.name);
+        if (match) catIdMap[seedCat.id] = match.id;
+      }
+
+      const movieRows = INITIAL_SEED_STATE.movies.map((m, idx) => ({
+        title: m.title,
+        title_ru: m.titleRu || null,
+        original_title: m.originalTitle || null,
+        year: m.year || null,
+        runtime_minutes: m.runtimeMinutes || null,
+        director: m.director || null,
+        external_rating: m.externalRating || null,
+        external_rating_source: m.externalRatingSource || null,
+        imdb_id: m.imdbId || null,
+        genres: m.genres || [],
+        poster_url: m.posterUrl || null,
+        description: m.description,
+        description_ru: m.descriptionRu || '',
+        external_url: m.externalUrl || null,
+        media_type: m.mediaType,
+        note: m.note || null,
+        category_ids: m.categoryIds.map((id) => catIdMap[id]).filter(Boolean),
+        manual_order: idx,
+        added_by: currentUserId,
+      }));
+
+      const { data: insertedMovies, error: moviesErr } = await supabase
+        .from('movies')
+        .insert(movieRows)
+        .select('id, title, manual_order');
+
+      if (moviesErr) {
+        setDbError(moviesErr.message);
+        return;
+      }
+
+      const movieIdMap: Record<string, string> = {};
+      INITIAL_SEED_STATE.movies.forEach((seedMovie, idx) => {
+        const match = (insertedMovies || []).find(
+          (row) => row.manual_order === idx && row.title === seedMovie.title
+        );
+        if (match) movieIdMap[seedMovie.id] = match.id;
+      });
+
+      const colRows = INITIAL_SEED_STATE.collections.map((col) => ({
+        name: col.name,
+        description: col.description,
+        movie_ids: col.movieIds.map((id) => movieIdMap[id]).filter(Boolean),
+        created_by: currentUserId,
+      }));
+
+      if (colRows.length > 0) {
+        await supabase.from('collections').insert(colRows);
+      }
+
+      await fetchSupabaseData();
+    } catch (err) {
+      setDbError(err instanceof Error ? err.message : 'Failed to import starter catalog');
+    } finally {
+      setSeedingCloud(false);
+    }
+  }, [usingSupabase, currentUserId, fetchSupabaseData]);
+
+  const foundProfile = state.users.find((u) => u.id === currentUserId);
+  const currentUser: UserProfile = foundProfile
+    ? { ...foundProfile, isAnonymous: authUserMeta?.isAnonymous }
+    : authUserMeta && currentUserId
+    ? {
+        id: currentUserId,
+        name: authUserMeta.name,
+        initials: getInitials(authUserMeta.name),
+        color: authUserMeta.color,
+        email: authUserMeta.email,
+        isAnonymous: authUserMeta.isAnonymous,
+      }
+    : state.users[0] || {
+        id: currentUserId || 'guest',
+        name: 'Guest',
+        initials: 'GU',
+        color: '#0A84FF',
+        isAnonymous: true,
+      };
+
+  // Toggle watched status for current user
+  const toggleWatched = useCallback(
+    async (movieId: string) => {
+      const uid = currentUser.id;
+      let willBeWatched = false;
+
+      setState((prev) => ({
+        ...prev,
+        movies: prev.movies.map((movie) => {
+          if (movie.id !== movieId) return movie;
+          const already = movie.watchedBy.includes(uid);
+          willBeWatched = !already;
+          return {
+            ...movie,
+            watchedBy: already
+              ? movie.watchedBy.filter((id) => id !== uid)
+              : [...movie.watchedBy, uid],
+          };
+        }),
+      }));
+
+      if (usingSupabase && supabase && uid) {
+        if (willBeWatched) {
+          await supabase
+            .from('watched')
+            .upsert({ movie_id: movieId, user_id: uid }, { onConflict: 'movie_id,user_id' });
+        } else {
+          await supabase.from('watched').delete().match({ movie_id: movieId, user_id: uid });
+        }
+      }
+    },
+    [currentUser.id, usingSupabase]
+  );
+
+  // Save or update multi-criteria rating for current user
+  const saveRating = useCallback(
+    async (movieId: string, scores: Record<string, number>, comment: string) => {
+      const uid = currentUser.id;
+      const now = new Date().toISOString();
+
+      setState((prev) => {
+        const existingIdx = prev.ratings.findIndex(
+          (r) => r.movieId === movieId && r.userId === uid
+        );
+        const updatedRatings = [...prev.ratings];
+        if (existingIdx >= 0) {
+          updatedRatings[existingIdx] = {
+            ...updatedRatings[existingIdx],
+            scores,
+            comment: comment.trim(),
+            updatedAt: now,
+          };
+        } else {
+          updatedRatings.push({
+            id: createId('rat'),
+            movieId,
+            userId: uid,
+            scores,
+            comment: comment.trim(),
+            updatedAt: now,
+          });
+        }
+
+        const updatedMovies = prev.movies.map((m) =>
+          m.id === movieId && !m.watchedBy.includes(uid)
+            ? { ...m, watchedBy: [...m.watchedBy, uid] }
+            : m
+        );
+
+        return {
+          ...prev,
+          ratings: updatedRatings,
+          movies: updatedMovies,
+        };
+      });
+
+      if (usingSupabase && supabase && uid) {
+        await supabase.from('ratings').upsert(
+          {
+            movie_id: movieId,
+            user_id: uid,
+            scores,
+            comment: comment.trim(),
+            updated_at: now,
+          },
+          { onConflict: 'movie_id,user_id' }
+        );
+        await supabase
+          .from('watched')
+          .upsert({ movie_id: movieId, user_id: uid }, { onConflict: 'movie_id,user_id' });
+      }
+    },
+    [currentUser.id, usingSupabase]
+  );
+
+  const deleteRating = useCallback(
+    async (movieId: string) => {
+      const uid = currentUser.id;
+      setState((prev) => ({
+        ...prev,
+        ratings: prev.ratings.filter((r) => !(r.movieId === movieId && r.userId === uid)),
+      }));
+
+      if (usingSupabase && supabase && uid) {
+        await supabase.from('ratings').delete().match({ movie_id: movieId, user_id: uid });
+      }
+    },
+    [currentUser.id, usingSupabase]
+  );
+
+  const addMovie = useCallback(
+    async (payload: NewMoviePayload) => {
+      const newMovieId = createId('m');
+      const now = new Date().toISOString();
+
+      if (!usingSupabase) {
+        setState((prev) => {
+          const minOrder = prev.movies.reduce((min, m) => Math.min(min, m.manualOrder), 0);
+          const newMovie: Movie = {
+            id: newMovieId,
+            title: payload.title.trim(),
+            titleRu: payload.titleRu?.trim() || undefined,
+            originalTitle: payload.originalTitle?.trim() || undefined,
+            year: payload.year,
+            runtimeMinutes: payload.runtimeMinutes,
+            director: payload.director?.trim() || undefined,
+            externalRating: payload.externalRating?.trim() || undefined,
+            externalRatingSource: payload.externalRatingSource?.trim() || undefined,
+            imdbId: payload.imdbId?.trim() || undefined,
+            genres: payload.genres?.length ? payload.genres : undefined,
+            posterUrl: payload.posterUrl?.trim() || undefined,
+            description: payload.description.trim() || '',
+            descriptionRu: payload.descriptionRu?.trim() || undefined,
+            externalUrl: payload.externalUrl?.trim() || undefined,
+            mediaType: payload.mediaType,
+            note: payload.note?.trim() || undefined,
+            categoryIds: payload.categoryIds,
+            watchedBy: [],
+            manualOrder: minOrder - 1,
+            createdAt: now,
+          };
+
+          const selectedColIds = new Set(payload.collectionIds || []);
+          const collections = prev.collections.map((col) =>
+            selectedColIds.has(col.id)
+              ? { ...col, movieIds: [newMovieId, ...col.movieIds] }
+              : col
+          );
+
+          return {
+            ...prev,
+            movies: [newMovie, ...prev.movies],
+            collections,
+          };
+        });
+        return;
+      }
+
+      if (supabase) {
+        const minOrder = state.movies.reduce((min, m) => Math.min(min, m.manualOrder), 0);
+        const { data: inserted, error } = await supabase
+          .from('movies')
+          .insert({
+            title: payload.title.trim(),
+            title_ru: payload.titleRu?.trim() || null,
+            original_title: payload.originalTitle?.trim() || null,
+            year: payload.year || null,
+            runtime_minutes: payload.runtimeMinutes || null,
+            director: payload.director?.trim() || null,
+            external_rating: payload.externalRating?.trim() || null,
+            external_rating_source: payload.externalRatingSource?.trim() || null,
+            imdb_id: payload.imdbId?.trim() || null,
+            genres: payload.genres || [],
+            poster_url: payload.posterUrl?.trim() || null,
+            description: payload.description.trim() || '',
+            description_ru: payload.descriptionRu?.trim() || '',
+            external_url: payload.externalUrl?.trim() || null,
+            media_type: payload.mediaType,
+            note: payload.note?.trim() || null,
+            category_ids: payload.categoryIds,
+            manual_order: minOrder - 1,
+            added_by: currentUser.id || null,
+          })
+          .select('id')
+          .single();
+
+        if (error) {
+          setDbError(error.message);
+          return;
+        }
+
+        if (inserted?.id && payload.collectionIds?.length) {
+          for (const colId of payload.collectionIds) {
+            const col = state.collections.find((c) => c.id === colId);
+            if (col) {
+              await supabase
+                .from('collections')
+                .update({ movie_ids: [inserted.id, ...col.movieIds] })
+                .eq('id', colId);
+            }
+          }
+        }
+        await fetchSupabaseData(true);
+      }
+    },
+    [usingSupabase, state.movies, state.collections, currentUser.id, fetchSupabaseData]
+  );
+
+  const updateMovie = useCallback(
+    async (movieId: string, patch: Partial<Omit<Movie, 'id' | 'createdAt'>>) => {
+      setState((prev) => ({
+        ...prev,
+        movies: prev.movies.map((m) => (m.id === movieId ? { ...m, ...patch } : m)),
+      }));
+
+      if (usingSupabase && supabase) {
+        const dbPatch: Record<string, unknown> = {};
+        if (patch.title !== undefined) dbPatch.title = patch.title;
+        if (patch.titleRu !== undefined) dbPatch.title_ru = patch.titleRu || null;
+        if (patch.originalTitle !== undefined) dbPatch.original_title = patch.originalTitle || null;
+        if (patch.year !== undefined) dbPatch.year = patch.year ?? null;
+        if (patch.runtimeMinutes !== undefined) dbPatch.runtime_minutes = patch.runtimeMinutes ?? null;
+        if (patch.director !== undefined) dbPatch.director = patch.director || null;
+        if (patch.externalRating !== undefined) dbPatch.external_rating = patch.externalRating || null;
+        if (patch.externalRatingSource !== undefined)
+          dbPatch.external_rating_source = patch.externalRatingSource || null;
+        if (patch.imdbId !== undefined) dbPatch.imdb_id = patch.imdbId || null;
+        if (patch.genres !== undefined) dbPatch.genres = patch.genres || [];
+        if (patch.posterUrl !== undefined) dbPatch.poster_url = patch.posterUrl || null;
+        if (patch.description !== undefined) dbPatch.description = patch.description;
+        if (patch.descriptionRu !== undefined) dbPatch.description_ru = patch.descriptionRu || '';
+        if (patch.externalUrl !== undefined) dbPatch.external_url = patch.externalUrl || null;
+        if (patch.note !== undefined) dbPatch.note = patch.note || null;
+        if (patch.categoryIds !== undefined) dbPatch.category_ids = patch.categoryIds;
+        if (patch.manualOrder !== undefined) dbPatch.manual_order = patch.manualOrder;
+        if (Object.keys(dbPatch).length > 0) {
+          await supabase.from('movies').update(dbPatch).eq('id', movieId);
+        }
+      }
+    },
+    [usingSupabase]
+  );
+
+  const deleteMovie = useCallback(
+    async (movieId: string) => {
+      setState((prev) => ({
+        ...prev,
+        movies: prev.movies.filter((m) => m.id !== movieId),
+        ratings: prev.ratings.filter((r) => r.movieId !== movieId),
+        collections: prev.collections.map((c) => ({
+          ...c,
+          movieIds: c.movieIds.filter((id) => id !== movieId),
+        })),
+      }));
+
+      if (usingSupabase && supabase) {
+        await supabase.from('movies').delete().eq('id', movieId);
+      }
+    },
+    [usingSupabase]
+  );
+
+  const reorderMovies = useCallback(
+    async (sourceMovieId: string, targetMovieId: string) => {
+      if (sourceMovieId === targetMovieId) return;
+
+      let updatedPairs: Array<{ id: string; manualOrder: number }> = [];
+
+      setState((prev) => {
+        const sorted = [...prev.movies].sort((a, b) => a.manualOrder - b.manualOrder);
+        const fromIdx = sorted.findIndex((m) => m.id === sourceMovieId);
+        const toIdx = sorted.findIndex((m) => m.id === targetMovieId);
+        if (fromIdx === -1 || toIdx === -1) return prev;
+
+        const [moved] = sorted.splice(fromIdx, 1);
+        sorted.splice(toIdx, 0, moved);
+
+        const reindexed = sorted.map((m, idx) => ({ ...m, manualOrder: idx }));
+        updatedPairs = reindexed.map((m) => ({ id: m.id, manualOrder: m.manualOrder }));
+
+        return {
+          ...prev,
+          movies: reindexed,
+        };
+      });
+
+      if (usingSupabase && supabase && updatedPairs.length > 0) {
+        await Promise.all(
+          updatedPairs.map((pair) =>
+            supabase!.from('movies').update({ manual_order: pair.manualOrder }).eq('id', pair.id)
+          )
+        );
+      }
+    },
+    [usingSupabase]
+  );
+
+  const addCategory = useCallback(
+    async (name: string, color: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      if (!usingSupabase) {
+        const newCat: Category = { id: createId('cat'), name: trimmed, color };
+        setState((prev) => ({ ...prev, categories: [...prev.categories, newCat] }));
+        return;
+      }
+
+      if (supabase) {
+        await supabase
+          .from('categories')
+          .insert({ name: trimmed, color, created_by: currentUser.id || null });
+        await fetchSupabaseData(true);
+      }
+    },
+    [usingSupabase, currentUser.id, fetchSupabaseData]
+  );
+
+  const deleteCategory = useCallback(
+    async (categoryId: string) => {
+      setState((prev) => ({
+        ...prev,
+        categories: prev.categories.filter((c) => c.id !== categoryId),
+        movies: prev.movies.map((m) => ({
+          ...m,
+          categoryIds: m.categoryIds.filter((id) => id !== categoryId),
+        })),
+      }));
+
+      if (usingSupabase && supabase) {
+        await supabase.from('categories').delete().eq('id', categoryId);
+      }
+    },
+    [usingSupabase]
+  );
+
+  const addCollection = useCallback(
+    async (name: string, description: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      if (!usingSupabase) {
+        const col: MovieCollection = {
+          id: createId('col'),
+          name: trimmed,
+          description: description.trim(),
+          movieIds: [],
+        };
+        setState((prev) => ({ ...prev, collections: [...prev.collections, col] }));
+        return;
+      }
+
+      if (supabase) {
+        await supabase.from('collections').insert({
+          name: trimmed,
+          description: description.trim(),
+          movie_ids: [],
+          created_by: currentUser.id || null,
+        });
+        await fetchSupabaseData(true);
+      }
+    },
+    [usingSupabase, currentUser.id, fetchSupabaseData]
+  );
+
+  const deleteCollection = useCallback(
+    async (collectionId: string) => {
+      setState((prev) => ({
+        ...prev,
+        collections: prev.collections.filter((c) => c.id !== collectionId),
+      }));
+
+      if (usingSupabase && supabase) {
+        await supabase.from('collections').delete().eq('id', collectionId);
+      }
+    },
+    [usingSupabase]
+  );
+
+  const toggleMovieInCollection = useCallback(
+    async (collectionId: string, movieId: string) => {
+      let nextMovieIds: string[] = [];
+
+      setState((prev) => ({
+        ...prev,
+        collections: prev.collections.map((col) => {
+          if (col.id !== collectionId) return col;
+          const exists = col.movieIds.includes(movieId);
+          nextMovieIds = exists
+            ? col.movieIds.filter((id) => id !== movieId)
+            : [...col.movieIds, movieId];
+          return { ...col, movieIds: nextMovieIds };
+        }),
+      }));
+
+      if (usingSupabase && supabase) {
+        await supabase
+          .from('collections')
+          .update({ movie_ids: nextMovieIds })
+          .eq('id', collectionId);
+      }
+    },
+    [usingSupabase]
+  );
+
+  const addCriterion = useCallback(
+    async (name: string, weight: number) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const clamped = Math.max(1, Math.min(100, Math.round(weight)));
+      if (!usingSupabase) {
+        setState((prev) => ({
+          ...prev,
+          criteria: [...prev.criteria, { id: createId('crit'), name: trimmed, weight: clamped }],
+        }));
+        return;
+      }
+
+      if (supabase) {
+        await supabase.from('criteria').insert({
+          name: trimmed,
+          weight: clamped,
+          position: state.criteria.length,
+        });
+        await fetchSupabaseData(true);
+      }
+    },
+    [usingSupabase, fetchSupabaseData, state.criteria.length]
+  );
+
+  const updateCriterion = useCallback(
+    async (id: string, name: string, weight: number) => {
+      const clamped = Math.max(1, Math.min(100, Math.round(weight)));
+      setState((prev) => ({
+        ...prev,
+        criteria: prev.criteria.map((c) =>
+          c.id === id ? { ...c, name: name.trim() || c.name, weight: clamped } : c
+        ),
+      }));
+
+      if (usingSupabase && supabase) {
+        await supabase
+          .from('criteria')
+          .update({ name: name.trim(), weight: clamped })
+          .eq('id', id);
+      }
+    },
+    [usingSupabase]
+  );
+
+  const deleteCriterion = useCallback(
+    async (id: string) => {
+      setState((prev) => {
+        if (prev.criteria.length <= 1) return prev;
+        return {
+          ...prev,
+          criteria: prev.criteria.filter((c) => c.id !== id),
+        };
+      });
+
+      if (usingSupabase && supabase) {
+        await supabase.from('criteria').delete().eq('id', id);
+      }
+    },
+    [usingSupabase]
+  );
+
+  const resetCriteriaToDefault = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      criteria: SEED_CRITERIA,
+    }));
+  }, []);
+
+  const resetDemoData = useCallback(() => {
+    if (usingSupabase) return;
+    localStorage.removeItem(STORAGE_KEY);
+    setState(INITIAL_SEED_STATE);
+    setCurrentUserId(INITIAL_SEED_STATE.users[0].id);
+  }, [usingSupabase]);
+
+  return {
+    state,
+    currentUser,
+    setCurrentUserId,
+    loading,
+    seedingCloud,
+    authError,
+    dbError,
+    schemaNotReady,
+    isSupabaseConfigured,
+    usingSupabase,
+    localPreviewMode,
+    supabaseAuthenticated,
+    realtimeConnected,
+    enterLocalPreview,
+    exitLocalPreview,
+    refreshSupabaseData: () => fetchSupabaseData(false),
+    seedStarterCatalogToSupabase,
+    signInAnonymously,
+    signInWithGoogle,
+    updateDisplayName,
+    signInWithEmail,
+    signUpWithEmail,
+    signOut,
+    toggleWatched,
+    saveRating,
+    deleteRating,
+    addMovie,
+    updateMovie,
+    deleteMovie,
+    reorderMovies,
+    addCategory,
+    deleteCategory,
+    addCollection,
+    deleteCollection,
+    toggleMovieInCollection,
+    addCriterion,
+    updateCriterion,
+    deleteCriterion,
+    resetCriteriaToDefault,
+    resetDemoData,
+  };
+}

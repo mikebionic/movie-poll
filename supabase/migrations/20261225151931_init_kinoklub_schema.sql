@@ -1,0 +1,247 @@
+-- ============================================================================
+-- MovieClub / КиноКлуб — Initial Migration (PostgreSQL + RLS + Realtime)
+-- Supports: Google OAuth, Anonymous Name Sign-In, Email Auth,
+-- Bilingual Movie Metadata (EN first + RU), Director, External Ratings,
+-- SmartScore Criteria, Watched Tracking, Collections & Live Realtime.
+-- ============================================================================
+
+create extension if not exists "uuid-ossp";
+
+create table if not exists public.profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  display_name text not null,
+  avatar_color text not null default '#0A84FF',
+  created_at timestamptz not null default now()
+);
+
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+declare
+  resolved_name text;
+begin
+  resolved_name := coalesce(
+    nullif(trim(new.raw_user_meta_data ->> 'display_name'), ''),
+    nullif(trim(new.raw_user_meta_data ->> 'full_name'), ''),
+    nullif(trim(new.raw_user_meta_data ->> 'name'), ''),
+    nullif(split_part(coalesce(new.email, ''), '@', 1), ''),
+    'Guest'
+  );
+
+  insert into public.profiles (id, display_name, avatar_color)
+  values (
+    new.id,
+    resolved_name,
+    coalesce(nullif(new.raw_user_meta_data ->> 'avatar_color', ''), '#0A84FF')
+  )
+  on conflict (id) do update
+    set display_name = excluded.display_name
+    where public.profiles.display_name = 'Guest';
+
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute procedure public.handle_new_user();
+
+create table if not exists public.categories (
+  id uuid primary key default uuid_generate_v4(),
+  name text not null unique,
+  color text not null default '#0A84FF',
+  created_by uuid references public.profiles(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.criteria (
+  id uuid primary key default uuid_generate_v4(),
+  name text not null unique,
+  weight integer not null check (weight >= 1 and weight <= 100),
+  position integer not null default 0,
+  created_at timestamptz not null default now()
+);
+
+insert into public.criteria (name, weight, position)
+values
+  ('Story & Plot', 35, 0),
+  ('Atmosphere & Visuals', 25, 1),
+  ('Acting & Cast', 20, 2),
+  ('Impact & Rewatch', 20, 3)
+on conflict (name) do nothing;
+
+create table if not exists public.movies (
+  id uuid primary key default uuid_generate_v4(),
+  title text not null,
+  title_ru text,
+  original_title text,
+  year integer,
+  runtime_minutes integer,
+  director text,
+  external_rating text,
+  external_rating_source text,
+  imdb_id text,
+  genres text[] not null default '{}',
+  poster_url text,
+  description text not null default '',
+  description_ru text not null default '',
+  external_url text,
+  media_type text not null default 'movie' check (media_type in ('movie', 'series', 'episode')),
+  note text,
+  category_ids uuid[] not null default '{}',
+  manual_order integer not null default 0,
+  added_by uuid references public.profiles(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+
+alter table public.movies add column if not exists title_ru text;
+alter table public.movies add column if not exists runtime_minutes integer;
+alter table public.movies add column if not exists director text;
+alter table public.movies add column if not exists external_rating text;
+alter table public.movies add column if not exists external_rating_source text;
+alter table public.movies add column if not exists imdb_id text;
+alter table public.movies add column if not exists genres text[] not null default '{}';
+alter table public.movies add column if not exists description_ru text not null default '';
+
+create index if not exists idx_movies_manual_order on public.movies (manual_order);
+create index if not exists idx_movies_category_ids on public.movies using gin (category_ids);
+
+create table if not exists public.ratings (
+  id uuid primary key default uuid_generate_v4(),
+  movie_id uuid not null references public.movies(id) on delete cascade,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  scores jsonb not null default '{}'::jsonb,
+  comment text not null default '',
+  updated_at timestamptz not null default now(),
+  unique (movie_id, user_id)
+);
+
+create index if not exists idx_ratings_movie_id on public.ratings (movie_id);
+
+create table if not exists public.watched (
+  id uuid primary key default uuid_generate_v4(),
+  movie_id uuid not null references public.movies(id) on delete cascade,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  watched_at timestamptz not null default now(),
+  unique (movie_id, user_id)
+);
+
+create index if not exists idx_watched_movie_id on public.watched (movie_id);
+
+create table if not exists public.collections (
+  id uuid primary key default uuid_generate_v4(),
+  name text not null,
+  description text not null default '',
+  movie_ids uuid[] not null default '{}',
+  created_by uuid references public.profiles(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+
+alter table public.profiles enable row level security;
+alter table public.categories enable row level security;
+alter table public.criteria enable row level security;
+alter table public.movies enable row level security;
+alter table public.ratings enable row level security;
+alter table public.watched enable row level security;
+alter table public.collections enable row level security;
+
+drop policy if exists "Profiles readable by authenticated" on public.profiles;
+create policy "Profiles readable by authenticated"
+  on public.profiles for select to authenticated using (true);
+drop policy if exists "Users insert own profile" on public.profiles;
+create policy "Users insert own profile"
+  on public.profiles for insert to authenticated with check (auth.uid() = id);
+drop policy if exists "Users update own profile" on public.profiles;
+create policy "Users update own profile"
+  on public.profiles for update to authenticated using (auth.uid() = id);
+
+drop policy if exists "Categories readable by authenticated" on public.categories;
+create policy "Categories readable by authenticated"
+  on public.categories for select to authenticated using (true);
+drop policy if exists "Categories insertable by authenticated" on public.categories;
+create policy "Categories insertable by authenticated"
+  on public.categories for insert to authenticated with check (true);
+drop policy if exists "Categories updatable by authenticated" on public.categories;
+create policy "Categories updatable by authenticated"
+  on public.categories for update to authenticated using (true);
+drop policy if exists "Categories deletable by authenticated" on public.categories;
+create policy "Categories deletable by authenticated"
+  on public.categories for delete to authenticated using (true);
+
+drop policy if exists "Criteria readable by authenticated" on public.criteria;
+create policy "Criteria readable by authenticated"
+  on public.criteria for select to authenticated using (true);
+drop policy if exists "Criteria manageable by authenticated" on public.criteria;
+create policy "Criteria manageable by authenticated"
+  on public.criteria for all to authenticated using (true) with check (true);
+
+drop policy if exists "Movies readable by authenticated" on public.movies;
+create policy "Movies readable by authenticated"
+  on public.movies for select to authenticated using (true);
+drop policy if exists "Movies insertable by authenticated" on public.movies;
+create policy "Movies insertable by authenticated"
+  on public.movies for insert to authenticated with check (true);
+drop policy if exists "Movies updatable by authenticated" on public.movies;
+create policy "Movies updatable by authenticated"
+  on public.movies for update to authenticated using (true);
+drop policy if exists "Movies deletable by authenticated" on public.movies;
+create policy "Movies deletable by authenticated"
+  on public.movies for delete to authenticated using (true);
+
+drop policy if exists "Ratings readable by authenticated" on public.ratings;
+create policy "Ratings readable by authenticated"
+  on public.ratings for select to authenticated using (true);
+drop policy if exists "Users insert own ratings" on public.ratings;
+create policy "Users insert own ratings"
+  on public.ratings for insert to authenticated with check (auth.uid() = user_id);
+drop policy if exists "Users update own ratings" on public.ratings;
+create policy "Users update own ratings"
+  on public.ratings for update to authenticated using (auth.uid() = user_id);
+drop policy if exists "Users delete own ratings" on public.ratings;
+create policy "Users delete own ratings"
+  on public.ratings for delete to authenticated using (auth.uid() = user_id);
+
+drop policy if exists "Watched readable by authenticated" on public.watched;
+create policy "Watched readable by authenticated"
+  on public.watched for select to authenticated using (true);
+drop policy if exists "Users insert own watched" on public.watched;
+create policy "Users insert own watched"
+  on public.watched for insert to authenticated with check (auth.uid() = user_id);
+drop policy if exists "Users delete own watched" on public.watched;
+create policy "Users delete own watched"
+  on public.watched for delete to authenticated using (auth.uid() = user_id);
+
+drop policy if exists "Collections readable by authenticated" on public.collections;
+create policy "Collections readable by authenticated"
+  on public.collections for select to authenticated using (true);
+drop policy if exists "Collections manageable by authenticated" on public.collections;
+create policy "Collections manageable by authenticated"
+  on public.collections for all to authenticated using (true) with check (true);
+
+alter table public.movies replica identity full;
+alter table public.ratings replica identity full;
+alter table public.watched replica identity full;
+alter table public.categories replica identity full;
+alter table public.criteria replica identity full;
+alter table public.collections replica identity full;
+
+do $$
+declare
+  tbl text;
+begin
+  foreach tbl in array array['profiles', 'categories', 'criteria', 'movies', 'ratings', 'watched', 'collections']
+  loop
+    if not exists (
+      select 1
+      from pg_publication_tables
+      where pubname = 'supabase_realtime'
+        and schemaname = 'public'
+        and tablename = tbl
+    ) then
+      execute format('alter publication supabase_realtime add table public.%I', tbl);
+    end if;
+  end loop;
+end $$;
