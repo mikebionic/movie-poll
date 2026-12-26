@@ -3,6 +3,8 @@ name: Deploy to GitHub Pages
 on:
   push:
     branches: ["main", "master"]
+  schedule:
+    - cron: "0 4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -32,12 +34,14 @@ jobs:
       - name: Build production bundle
         env:
           GITHUB_PAGES: "true"
+          SITE_BASE_URL: "https://mikebionic.github.io/movie-poll"
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || 'https://cukjfhwucrkctalwiaxi.supabase.co' }}
           VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY || 'sb_publishable_jzqgGK_G0TP__CrvEuGHsg_zBYtzC2s' }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
           VITE_TMDB_API_KEY: ${{ secrets.VITE_TMDB_API_KEY }}
         run: |
           npm run build
+          node scripts/generate-share-pages.mjs
           cp dist/index.html dist/404.html
 
       - name: Setup Pages

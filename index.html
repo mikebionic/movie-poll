@@ -4,20 +4,64 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#070A10" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="CinemaPoll" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="manifest" href="./site.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-    <link rel="apple-touch-icon" href="./favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+    <link rel="canonical" href="https://mikebionic.github.io/movie-poll/" />
     <title>CinemaPoll | Collaborative Movie Lists & Smart Ratings</title>
     <meta
       name="description"
-      content="Discover movies from open databases, save bilingual English & Russian metadata, rate with multi-criteria Bayesian SmartScore, and track watched films with friends."
+      content="Rate films with multi-criteria Bayesian SmartScore, award Medals of Honour, and explore storyline connections with your movie club."
     />
+
+    <!-- Facebook / Apple iMessage / WhatsApp / Telegram OpenGraph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="CinemaPoll" />
+    <meta property="og:url" content="https://mikebionic.github.io/movie-poll/" />
     <meta property="og:title" content="CinemaPoll | Collaborative Movie Lists & Smart Ratings" />
     <meta
       property="og:description"
-      content="Discover movies from open databases, save bilingual English & Russian metadata, rate with multi-criteria Bayesian SmartScore, and track watched films with friends."
+      content="Rate films with multi-criteria Bayesian SmartScore, award Medals of Honour, and explore storyline connections with your movie club."
     />
-    <meta property="og:type" content="website" />
+    <meta property="og:image" content="https://mikebionic.github.io/movie-poll/og-cover.png" />
+    <meta property="og:image:secure_url" content="https://mikebionic.github.io/movie-poll/og-cover.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="CinemaPoll collaborative movie club catalog and SmartScore ratings" />
+
+    <!-- Twitter / X Social Card -->
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="CinemaPoll | Collaborative Movie Lists & Smart Ratings" />
+    <meta
+      name="twitter:description"
+      content="Rate films with multi-criteria Bayesian SmartScore, award Medals of Honour, and explore storyline connections with your movie club."
+    />
+    <meta name="twitter:image" content="https://mikebionic.github.io/movie-poll/og-cover.png" />
+    <meta name="twitter:image:alt" content="CinemaPoll collaborative movie club catalog" />
+
+    <!-- Schema.org Structured Data -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "CinemaPoll",
+        "url": "https://mikebionic.github.io/movie-poll/",
+        "applicationCategory": "EntertainmentApplication",
+        "operatingSystem": "All",
+        "image": "https://mikebionic.github.io/movie-poll/og-cover.png",
+        "description": "Collaborative movie club catalog with multi-criteria Bayesian SmartScore, Medals of Honour, and an Obsidian-style storyline connection graph.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    </script>
+
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link

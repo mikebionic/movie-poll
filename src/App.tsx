@@ -39,6 +39,11 @@ import {
   ExternalPlotSuggestion,
 } from './lib/movieConnectionsApi';
 import { DiscoveredMovie } from './lib/movieDiscovery';
+import {
+  parseMovieIdFromLocation,
+  syncDocumentMovieMeta,
+  syncUrlWithMovieId,
+} from './lib/shareMovie';
 import { NewMoviePayload, useCinemaStore } from './store/useCinemaStore';
 import {
   ActiveTab,
@@ -147,6 +152,9 @@ export default function App() {
     focusRating: boolean;
     focusConnections?: boolean;
   } | null>(null);
+  const [pendingDeepLinkMovieId, setPendingDeepLinkMovieId] = useState<string | null>(() =>
+    parseMovieIdFromLocation()
+  );
 
   // Preserve exact catalog scroll position across MovieDetailModal open/rating/close
   const savedScrollYRef = useRef<number | null>(null);
@@ -719,6 +727,57 @@ export default function App() {
         : null,
     [activeMovieState, state.movies]
   );
+
+  // Open deep-linked movie (`?movie=<id>` or `/m/<id>/`) once catalog loads
+  useEffect(() => {
+    if (!pendingDeepLinkMovieId) return;
+    if (state.movies.length === 0) return;
+
+    const target = state.movies.find((m) => m.id === pendingDeepLinkMovieId);
+    if (target) {
+      setActiveMovieState({
+        movieId: target.id,
+        focusRating: false,
+        focusConnections: false,
+      });
+      setPendingDeepLinkMovieId(null);
+    } else if (!loading) {
+      setPendingDeepLinkMovieId(null);
+    }
+  }, [pendingDeepLinkMovieId, state.movies, loading]);
+
+  // Keep browser URL synced with currently open movie modal
+  useEffect(() => {
+    if (pendingDeepLinkMovieId) return;
+    syncUrlWithMovieId(activeMovieState ? activeMovieState.movieId : null);
+  }, [activeMovieState, pendingDeepLinkMovieId]);
+
+  // Support browser back/forward navigation on shared movie URLs
+  useEffect(() => {
+    const handlePopState = () => {
+      const nextId = parseMovieIdFromLocation();
+      if (nextId) {
+        setActiveMovieState((prev) =>
+          prev?.movieId === nextId
+            ? prev
+            : { movieId: nextId, focusRating: false, focusConnections: false }
+        );
+      } else {
+        setActiveMovieState(null);
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  // Dynamically sync page title and OpenGraph / Twitter meta tags with active movie
+  useEffect(() => {
+    syncDocumentMovieMeta(
+      activeMovie,
+      lang,
+      activeMovie ? smartScoresByMovieId[activeMovie.id] : undefined
+    );
+  }, [activeMovie, lang, smartScoresByMovieId]);
 
   const ratedMoviesCount = useMemo(
     () => Object.values(smartScoresByMovieId).filter((b) => b.voteCount > 0).length,

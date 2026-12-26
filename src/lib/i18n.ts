@@ -165,6 +165,8 @@ export const COPY = {
     detail: {
       edit: 'Edit',
       connectionsBtn: 'Connections',
+      shareBtn: 'Share',
+      linkCopied: 'Link copied!',
       deleteConfirm: 'Delete?',
       yes: 'Yes',
       no: 'No',
@@ -473,6 +475,8 @@ export const COPY = {
     detail: {
       edit: 'Редактировать',
       connectionsBtn: 'Связи',
+      shareBtn: 'Поделиться',
+      linkCopied: 'Ссылка скопирована!',
       deleteConfirm: 'Удалить?',
       yes: 'Да',
       no: 'Нет',

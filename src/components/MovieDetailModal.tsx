@@ -9,6 +9,7 @@ import {
   GitFork,
   Languages,
   Pencil,
+  Share2,
   Star,
   Tag,
   Trash2,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { COPY, getMovieDisplayText } from '../lib/i18n';
 import { ExternalPlotSuggestion } from '../lib/movieConnectionsApi';
+import { copyTextToClipboard, getMovieShareUrl } from '../lib/shareMovie';
 import {
   Category,
   Criterion,
@@ -128,6 +130,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
   });
   const [comment, setComment] = useState<string>(myExistingRating?.comment ?? '');
   const [savedFeedback, setSavedFeedback] = useState(false);
+  const [shareCopied, setShareCopied] = useState(false);
   const [imgError, setImgError] = useState(false);
   const [showSecondaryLang, setShowSecondaryLang] = useState(false);
 
@@ -184,6 +187,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
       setScores(next);
       setComment(myExistingRating?.comment ?? '');
       setSavedFeedback(false);
+      setShareCopied(false);
       setImgError(false);
       setEditing(false);
       setConfirmDelete(false);
@@ -280,6 +284,42 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
     setTimeout(() => setSavedFeedback(false), 1800);
   };
 
+  const handleShareMovie = async () => {
+    const shareUrl = getMovieShareUrl(movie.id);
+    const titleWithYear = movie.year
+      ? `${display.primaryTitle} (${movie.year})`
+      : display.primaryTitle;
+
+    const isCoarsePointer =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
+
+    if (isCoarsePointer && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: `${titleWithYear} · CinemaPoll`,
+          text: display.primaryDescription
+            ? display.primaryDescription.slice(0, 140)
+            : titleWithYear,
+          url: shareUrl,
+        });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        // Fall back to copying URL
+      }
+    }
+
+    const copied = await copyTextToClipboard(shareUrl);
+    if (copied) {
+      setShareCopied(true);
+      window.setTimeout(() => setShareCopied(false), 2200);
+    }
+  };
+
   const handleToggleCategoryOnMovie = (catId: string) => {
     const exists = movie.categoryIds.includes(catId);
     const next = exists
@@ -346,6 +386,26 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleShareMovie}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                shareCopied
+                  ? 'border-[#30D158]/55 bg-[#30D158]/20 text-[#98F5B1]'
+                  : 'border-white/[0.12] bg-white/[0.05] text-white/85 hover:border-[#5AC8FA]/40 hover:bg-[#0A84FF]/15 hover:text-white'
+              }`}
+              title={shareCopied ? t.linkCopied : t.shareBtn}
+            >
+              {shareCopied ? (
+                <Check className="h-3.5 w-3.5" />
+              ) : (
+                <Share2 className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {shareCopied ? t.linkCopied : t.shareBtn}
+              </span>
+            </button>
+
             {allMovies.length > 1 && (
               <button
                 type="button"

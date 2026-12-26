@@ -1,0 +1,21 @@
+{
+  "name": "CinemaPoll",
+  "short_name": "CinemaPoll",
+  "description": "Collaborative movie club catalog, multi-criteria Bayesian SmartScore voting, Medal of Honour, and storyline connections graph.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#070A10",
+  "theme_color": "#0A84FF",
+  "icons": [
+    {
+      "src": "./apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
