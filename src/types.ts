@@ -9,6 +9,7 @@ export interface UserProfile {
   avatarUrl?: string;
   email?: string;
   isAnonymous?: boolean;
+  isAdmin?: boolean;
 }
 
 export interface Category {

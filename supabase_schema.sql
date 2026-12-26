@@ -13,10 +13,21 @@ create table if not exists public.profiles (
   display_name text not null,
   avatar_color text not null default '#0A84FF',
   avatar_url text,
+  is_admin boolean not null default false,
   created_at timestamptz not null default now()
 );
 
 alter table public.profiles add column if not exists avatar_url text;
+alter table public.profiles add column if not exists is_admin boolean not null default false;
+
+-- Ensure initial owner muhammedjepbarov@gmail.com is marked as admin in profiles
+update public.profiles p
+set is_admin = true
+from auth.users u
+where p.id = u.id
+  and lower(coalesce(u.email, '')) = 'muhammedjepbarov@gmail.com'
+  and u.email_confirmed_at is not null
+  and coalesce(u.is_anonymous, false) = false;
 
 create or replace function public.handle_new_user()
 returns trigger
@@ -26,6 +37,7 @@ as $$
 declare
   resolved_name text;
   resolved_avatar text;
+  bootstrap_admin boolean;
 begin
   resolved_name := coalesce(
     nullif(trim(new.raw_user_meta_data ->> 'display_name'), ''),
@@ -40,19 +52,27 @@ begin
     nullif(trim(new.raw_user_meta_data ->> 'picture'), '')
   );
 
-  insert into public.profiles (id, display_name, avatar_color, avatar_url)
+  bootstrap_admin := (
+    lower(coalesce(new.email, '')) = 'muhammedjepbarov@gmail.com'
+    and new.email_confirmed_at is not null
+    and coalesce(new.is_anonymous, false) = false
+  );
+
+  insert into public.profiles (id, display_name, avatar_color, avatar_url, is_admin)
   values (
     new.id,
     resolved_name,
     coalesce(nullif(new.raw_user_meta_data ->> 'avatar_color', ''), '#0A84FF'),
-    resolved_avatar
+    resolved_avatar,
+    bootstrap_admin
   )
   on conflict (id) do update
     set display_name = case
           when public.profiles.display_name = 'Guest' then excluded.display_name
           else public.profiles.display_name
         end,
-        avatar_url = coalesce(excluded.avatar_url, public.profiles.avatar_url);
+        avatar_url = coalesce(excluded.avatar_url, public.profiles.avatar_url),
+        is_admin = public.profiles.is_admin or excluded.is_admin;
 
   return new;
 end;
@@ -181,6 +201,69 @@ alter table public.watched enable row level security;
 alter table public.collections enable row level security;
 alter table public.movie_connections enable row level security;
 
+create or replace function public.is_cinema_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, auth
+as $$
+  select exists (
+    select 1
+    from auth.users u
+    left join public.profiles p on p.id = u.id
+    where u.id = auth.uid()
+      and coalesce(u.is_anonymous, false) = false
+      and (
+        coalesce(p.is_admin, false) = true
+        or (
+          lower(coalesce(u.email, '')) = 'muhammedjepbarov@gmail.com'
+          and u.email_confirmed_at is not null
+        )
+      )
+  );
+$$;
+
+revoke all on function public.is_cinema_admin() from public;
+grant execute on function public.is_cinema_admin() to authenticated;
+
+-- Prevent non-admin API callers from self-promoting via profiles.is_admin
+create or replace function public.protect_profile_admin_flag()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+begin
+  -- Allow trusted DB/service migrations (SQL Editor, triggers) where auth.uid() is null
+  if auth.uid() is null then
+    return new;
+  end if;
+
+  if tg_op = 'INSERT' then
+    if coalesce(new.is_admin, false) = true and not public.is_cinema_admin() then
+      new.is_admin := false;
+    end if;
+    return new;
+  end if;
+
+  if tg_op = 'UPDATE' then
+    if new.is_admin is distinct from old.is_admin and not public.is_cinema_admin() then
+      raise exception 'Only admins can modify admin privileges'
+        using errcode = '42501';
+    end if;
+    return new;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_protect_profile_admin_flag on public.profiles;
+create trigger trg_protect_profile_admin_flag
+  before insert or update on public.profiles
+  for each row execute procedure public.protect_profile_admin_flag();
+
 drop policy if exists "Profiles readable by authenticated" on public.profiles;
 drop policy if exists "Profiles readable by everyone" on public.profiles;
 create policy "Profiles readable by everyone"
@@ -190,7 +273,9 @@ create policy "Users insert own profile"
   on public.profiles for insert to authenticated with check (auth.uid() = id);
 drop policy if exists "Users update own profile" on public.profiles;
 create policy "Users update own profile"
-  on public.profiles for update to authenticated using (auth.uid() = id);
+  on public.profiles for update to authenticated
+  using (auth.uid() = id or public.is_cinema_admin())
+  with check (auth.uid() = id or public.is_cinema_admin());
 
 drop policy if exists "Categories readable by authenticated" on public.categories;
 drop policy if exists "Categories readable by everyone" on public.categories;
@@ -222,11 +307,16 @@ drop policy if exists "Movies insertable by authenticated" on public.movies;
 create policy "Movies insertable by authenticated"
   on public.movies for insert to authenticated with check (true);
 drop policy if exists "Movies updatable by authenticated" on public.movies;
-create policy "Movies updatable by authenticated"
-  on public.movies for update to authenticated using (true);
+drop policy if exists "Movies updatable by admin only" on public.movies;
+create policy "Movies updatable by admin only"
+  on public.movies for update to authenticated
+  using (public.is_cinema_admin())
+  with check (public.is_cinema_admin());
 drop policy if exists "Movies deletable by authenticated" on public.movies;
-create policy "Movies deletable by authenticated"
-  on public.movies for delete to authenticated using (true);
+drop policy if exists "Movies deletable by admin only" on public.movies;
+create policy "Movies deletable by admin only"
+  on public.movies for delete to authenticated
+  using (public.is_cinema_admin());
 
 drop policy if exists "Ratings readable by authenticated" on public.ratings;
 drop policy if exists "Ratings readable by everyone" on public.ratings;

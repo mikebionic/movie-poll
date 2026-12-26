@@ -54,6 +54,7 @@ interface MovieDetailModalProps {
   breakdown: SmartScoreBreakdown;
   initialFocusRating?: boolean;
   initialFocusConnections?: boolean;
+  canEditOrDelete?: boolean;
   onClose: () => void;
   onToggleWatched: (movieId: string) => void;
   onToggleMedalOfHonour: (movieId: string) => void;
@@ -103,6 +104,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
   breakdown,
   initialFocusRating = false,
   initialFocusConnections = false,
+  canEditOrDelete = false,
   onClose,
   onToggleWatched,
   onToggleMedalOfHonour,
@@ -249,6 +251,13 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
   }, [initialFocusRating, initialFocusConnections, movie.id]);
 
   useEffect(() => {
+    if (!canEditOrDelete) {
+      setEditing(false);
+      setConfirmDelete(false);
+    }
+  }, [canEditOrDelete]);
+
+  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
@@ -321,6 +330,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
   };
 
   const handleToggleCategoryOnMovie = (catId: string) => {
+    if (!canEditOrDelete) return;
     const exists = movie.categoryIds.includes(catId);
     const next = exists
       ? movie.categoryIds.filter((id) => id !== catId)
@@ -330,8 +340,12 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
 
   const handleSaveEdit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canEditOrDelete) return;
     const parsedYear = editYear.trim() ? parseInt(editYear.trim(), 10) : undefined;
     const parsedRuntime = editRuntime.trim() ? parseInt(editRuntime.trim(), 10) : undefined;
+    const trimmedPoster = editPoster.trim();
+    const safePosterUrl =
+      trimmedPoster && /^https?:\/\//i.test(trimmedPoster) ? trimmedPoster : undefined;
     onUpdateMovie(movie.id, {
       title: editTitle.trim() || movie.title,
       titleRu: editTitleRu.trim() || undefined,
@@ -340,7 +354,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
       runtimeMinutes: Number.isFinite(parsedRuntime) ? parsedRuntime : undefined,
       externalRating: editExtRating.trim() || undefined,
       externalRatingSource: editExtSource.trim() || undefined,
-      posterUrl: editPoster.trim() || undefined,
+      posterUrl: safePosterUrl,
       description: editDesc.trim(),
       descriptionRu: editDescRu.trim() || undefined,
       note: editNote.trim() || undefined,
@@ -418,49 +432,53 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => setEditing((v) => !v)}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors cursor-pointer ${
-                editing
-                  ? 'border-[#0A84FF]/55 bg-[#0A84FF]/20 text-white'
-                  : 'border-white/[0.12] bg-white/[0.05] text-white/80 hover:bg-white/[0.1] hover:text-white'
-              }`}
-            >
-              <Pencil className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{t.edit}</span>
-            </button>
+            {canEditOrDelete && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setEditing((v) => !v)}
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors cursor-pointer ${
+                    editing
+                      ? 'border-[#0A84FF]/55 bg-[#0A84FF]/20 text-white'
+                      : 'border-white/[0.12] bg-white/[0.05] text-white/80 hover:bg-white/[0.1] hover:text-white'
+                  }`}
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">{t.edit}</span>
+                </button>
 
-            {!confirmDelete ? (
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(true)}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.12] bg-white/[0.05] text-white/60 transition-colors hover:border-red-400/40 hover:bg-red-500/15 hover:text-red-300 cursor-pointer"
-                title={t.deleteConfirm}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            ) : (
-              <div className="flex items-center gap-1 rounded-xl border border-red-400/40 bg-red-500/15 px-2.5 py-1 text-xs">
-                <span className="text-red-200">{t.deleteConfirm}</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onDeleteMovie(movie.id);
-                    onClose();
-                  }}
-                  className="rounded-lg bg-red-500 px-2 py-0.5 font-semibold text-white hover:bg-red-400 cursor-pointer"
-                >
-                  {t.yes}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(false)}
-                  className="rounded-lg px-1.5 py-0.5 text-white/80 hover:text-white cursor-pointer"
-                >
-                  {t.no}
-                </button>
-              </div>
+                {!confirmDelete ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(true)}
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.12] bg-white/[0.05] text-white/60 transition-colors hover:border-red-400/40 hover:bg-red-500/15 hover:text-red-300 cursor-pointer"
+                    title={t.deleteConfirm}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1 rounded-xl border border-red-400/40 bg-red-500/15 px-2.5 py-1 text-xs">
+                    <span className="text-red-200">{t.deleteConfirm}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteMovie(movie.id);
+                        onClose();
+                      }}
+                      className="rounded-lg bg-red-500 px-2 py-0.5 font-semibold text-white hover:bg-red-400 cursor-pointer"
+                    >
+                      {t.yes}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(false)}
+                      className="rounded-lg px-1.5 py-0.5 text-white/80 hover:text-white cursor-pointer"
+                    >
+                      {t.no}
+                    </button>
+                  </div>
+                )}
+              </>
             )}
 
             <button
@@ -606,8 +624,30 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                   <span>{t.categories}</span>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {categories.map((cat) => {
+                  {(canEditOrDelete
+                    ? categories
+                    : categories.filter((cat) => movie.categoryIds.includes(cat.id))
+                  ).map((cat) => {
                     const selected = movie.categoryIds.includes(cat.id);
+                    if (!canEditOrDelete) {
+                      return (
+                        <span
+                          key={cat.id}
+                          className="inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] font-medium"
+                          style={{
+                            borderColor: `${cat.color}66`,
+                            backgroundColor: `${cat.color}22`,
+                            color: cat.color,
+                          }}
+                        >
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ backgroundColor: cat.color }}
+                          />
+                          <span>{cat.name}</span>
+                        </span>
+                      );
+                    }
                     return (
                       <button
                         key={cat.id}
@@ -674,7 +714,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
 
             {/* Right column */}
             <div className="space-y-6 lg:col-span-8">
-              {editing ? (
+              {canEditOrDelete && editing ? (
                 <form
                   onSubmit={handleSaveEdit}
                   className="apple-glass-subtle space-y-3 rounded-2xl p-4"

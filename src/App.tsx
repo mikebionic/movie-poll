@@ -66,6 +66,7 @@ export default function App() {
   const {
     state,
     currentUser,
+    isAdmin,
     setCurrentUserId,
     loading,
     seedingCloud,
@@ -84,6 +85,7 @@ export default function App() {
     signInAnonymously,
     signInWithGoogle,
     updateDisplayName,
+    setUserAdmin,
     signInWithEmail,
     signUpWithEmail,
     signOut,
@@ -865,6 +867,7 @@ export default function App() {
         currentUser={currentUser}
         onSelectUser={setCurrentUserId}
         onUpdateDisplayName={updateDisplayName}
+        onSetUserAdmin={setUserAdmin}
         isSupabaseConfigured={isSupabaseConfigured && !localPreviewMode}
         supabaseAuthenticated={supabaseAuthenticated}
         onOpenAuthModal={() => setAuthModalOpen(true)}
@@ -1272,6 +1275,7 @@ export default function App() {
           }
           initialFocusRating={activeMovieState?.focusRating}
           initialFocusConnections={activeMovieState?.focusConnections}
+          canEditOrDelete={isAdmin}
           onClose={handleCloseMovieDetail}
           onToggleWatched={toggleWatched}
           onToggleMedalOfHonour={toggleMedalOfHonour}

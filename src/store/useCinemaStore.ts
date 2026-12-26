@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { INITIAL_SEED_STATE, SEED_CRITERIA } from '../data/seedData';
+import { isAdminEmail } from '../lib/admin';
 import { isSupabaseConfigured, supabase, supabaseKey, supabaseUrl } from '../lib/supabase';
 import {
   AppState,
@@ -307,6 +308,7 @@ export function useCinemaStore() {
         initials: getInitials(p.display_name),
         color: p.avatar_color || '#F59E0B',
         avatarUrl: typeof p.avatar_url === 'string' && p.avatar_url.trim() ? p.avatar_url.trim() : undefined,
+        isAdmin: Boolean(p.is_admin),
       }));
 
       const mappedCategories: Category[] = (categoriesRes.data || []).map((c) => ({
@@ -836,6 +838,37 @@ export function useCinemaStore() {
     [usingSupabase, supabaseAuthenticated, currentUserId]
   );
 
+  const setUserAdmin = useCallback(
+    async (targetUserId: string, makeAdmin: boolean) => {
+      if (!usingSupabase || !supabase || !supabaseAuthenticated || !currentUserId) return;
+      const callerIsAdmin = Boolean(
+        !authUserMeta?.isAnonymous &&
+          (Boolean(state.users.find((u) => u.id === currentUserId)?.isAdmin) ||
+            isAdminEmail(authUserMeta?.email))
+      );
+      if (!callerIsAdmin) return;
+      if (targetUserId === currentUserId && !makeAdmin) return;
+
+      setState((prev) => ({
+        ...prev,
+        users: prev.users.map((u) =>
+          u.id === targetUserId ? { ...u, isAdmin: makeAdmin } : u
+        ),
+      }));
+
+      const { error } = await supabase
+        .from('profiles')
+        .update({ is_admin: makeAdmin })
+        .eq('id', targetUserId);
+
+      if (error) {
+        setDbError(error.message);
+        await fetchSupabaseData(true);
+      }
+    },
+    [usingSupabase, supabaseAuthenticated, currentUserId, authUserMeta, state.users, fetchSupabaseData]
+  );
+
   const signInWithEmail = useCallback(
     async (email: string, password: string): Promise<AuthActionResult> => {
       if (!supabase) return { ok: false, error: 'Supabase is not configured' };
@@ -1035,6 +1068,12 @@ export function useCinemaStore() {
   }, [usingSupabase, ensureCloudWriteSession, ensureUserProfile, fetchSupabaseData]);
 
   const foundProfile = state.users.find((u) => u.id === currentUserId);
+  const isAdmin = Boolean(
+    usingSupabase &&
+      supabaseAuthenticated &&
+      !authUserMeta?.isAnonymous &&
+      (Boolean(foundProfile?.isAdmin) || isAdminEmail(authUserMeta?.email))
+  );
   const currentUser: UserProfile =
     usingSupabase && !supabaseAuthenticated
       ? {
@@ -1043,6 +1082,7 @@ export function useCinemaStore() {
           initials: getInitials(guestName),
           color: pickAvatarColor(guestName),
           isAnonymous: true,
+          isAdmin: false,
         }
       : foundProfile
       ? {
@@ -1050,6 +1090,7 @@ export function useCinemaStore() {
           avatarUrl: foundProfile.avatarUrl || authUserMeta?.avatarUrl,
           email: foundProfile.email || authUserMeta?.email,
           isAnonymous: authUserMeta?.isAnonymous,
+          isAdmin,
         }
       : authUserMeta && currentUserId
       ? {
@@ -1060,13 +1101,20 @@ export function useCinemaStore() {
           avatarUrl: authUserMeta.avatarUrl,
           email: authUserMeta.email,
           isAnonymous: authUserMeta.isAnonymous,
+          isAdmin,
         }
-      : state.users[0] || {
+      : state.users[0]
+      ? {
+          ...state.users[0],
+          isAdmin: false,
+        }
+      : {
           id: currentUserId || 'guest',
           name: guestName,
           initials: getInitials(guestName),
           color: '#0A84FF',
           isAnonymous: true,
+          isAdmin: false,
         };
 
   // Toggle watched status for current user
@@ -1557,6 +1605,8 @@ export function useCinemaStore() {
 
   const updateMovie = useCallback(
     async (movieId: string, patch: Partial<Omit<Movie, 'id' | 'createdAt'>>) => {
+      if (!isAdmin) return;
+
       setState((prev) => ({
         ...prev,
         movies: prev.movies.map((m) => (m.id === movieId ? { ...m, ...patch } : m)),
@@ -1585,15 +1635,21 @@ export function useCinemaStore() {
         if (patch.categoryIds !== undefined) dbPatch.category_ids = patch.categoryIds;
         if (patch.manualOrder !== undefined) dbPatch.manual_order = patch.manualOrder;
         if (Object.keys(dbPatch).length > 0) {
-          await supabase.from('movies').update(dbPatch).eq('id', movieId);
+          const { error } = await supabase.from('movies').update(dbPatch).eq('id', movieId);
+          if (error) {
+            setDbError(error.message);
+            await fetchSupabaseData(true);
+          }
         }
       }
     },
-    [usingSupabase, ensureCloudWriteSession]
+    [isAdmin, usingSupabase, ensureCloudWriteSession, fetchSupabaseData]
   );
 
   const deleteMovie = useCallback(
     async (movieId: string) => {
+      if (!isAdmin) return;
+
       setState((prev) => ({
         ...prev,
         movies: prev.movies.filter((m) => m.id !== movieId),
@@ -1607,10 +1663,14 @@ export function useCinemaStore() {
       if (usingSupabase && supabase) {
         const cloudUid = await ensureCloudWriteSession();
         if (!cloudUid) return;
-        await supabase.from('movies').delete().eq('id', movieId);
+        const { error } = await supabase.from('movies').delete().eq('id', movieId);
+        if (error) {
+          setDbError(error.message);
+          await fetchSupabaseData(true);
+        }
       }
     },
-    [usingSupabase, ensureCloudWriteSession]
+    [isAdmin, usingSupabase, ensureCloudWriteSession, fetchSupabaseData]
   );
 
   const reorderMovies = useCallback(
@@ -1637,7 +1697,7 @@ export function useCinemaStore() {
         };
       });
 
-      if (usingSupabase && supabase && updatedPairs.length > 0) {
+      if (usingSupabase && supabase && isAdmin && updatedPairs.length > 0) {
         const cloudUid = await ensureCloudWriteSession();
         if (!cloudUid) return;
         await Promise.all(
@@ -1647,7 +1707,7 @@ export function useCinemaStore() {
         );
       }
     },
-    [usingSupabase, ensureCloudWriteSession]
+    [usingSupabase, isAdmin, ensureCloudWriteSession]
   );
 
   const addCategory = useCallback(
@@ -1863,6 +1923,7 @@ export function useCinemaStore() {
   return {
     state,
     currentUser,
+    isAdmin,
     setCurrentUserId,
     loading,
     seedingCloud,
@@ -1883,6 +1944,7 @@ export function useCinemaStore() {
     signInAnonymously,
     signInWithGoogle,
     updateDisplayName,
+    setUserAdmin,
     signInWithEmail,
     signUpWithEmail,
     signOut,

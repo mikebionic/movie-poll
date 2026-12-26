@@ -10,6 +10,7 @@ import {
   Pencil,
   Plus,
   Rows3,
+  ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react';
 import { COPY } from '../lib/i18n';
@@ -24,6 +25,7 @@ interface HeaderProps {
   currentUser: UserProfile;
   onSelectUser: (userId: string) => void;
   onUpdateDisplayName: (newName: string) => void;
+  onSetUserAdmin?: (userId: string, makeAdmin: boolean) => void;
   isSupabaseConfigured: boolean;
   supabaseAuthenticated: boolean;
   onOpenAuthModal: () => void;
@@ -41,6 +43,7 @@ export const Header: React.FC<HeaderProps> = ({
   currentUser,
   onSelectUser,
   onUpdateDisplayName,
+  onSetUserAdmin,
   isSupabaseConfigured,
   supabaseAuthenticated,
   onOpenAuthModal,
@@ -52,6 +55,7 @@ export const Header: React.FC<HeaderProps> = ({
   const t = COPY[lang];
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [editingName, setEditingName] = useState(false);
+  const [manageAdminsOpen, setManageAdminsOpen] = useState(false);
   const [nameDraft, setNameDraft] = useState(currentUser.name);
   const menuRef = useRef<HTMLDivElement>(null);
 
@@ -64,6 +68,7 @@ export const Header: React.FC<HeaderProps> = ({
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setUserMenuOpen(false);
         setEditingName(false);
+        setManageAdminsOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -217,8 +222,13 @@ export const Header: React.FC<HeaderProps> = ({
               {userMenuOpen && (
                 <div className="apple-glass-sheet absolute right-0 mt-2 w-64 rounded-2xl p-2 space-y-2">
                   <div className="px-2 py-1">
-                    <div className="text-xs font-semibold text-white truncate">
-                      {currentUser.name}
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                      <span className="truncate">{currentUser.name}</span>
+                      {currentUser.isAdmin && (
+                        <span className="shrink-0 rounded-md border border-[#5AC8FA]/40 bg-[#0A84FF]/20 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[#5AC8FA]">
+                          {t.header.adminBadge}
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] text-white/50 truncate">
                       {currentUser.email || (currentUser.isAnonymous ? t.header.guestBadge : 'movie-poll')}
@@ -252,11 +262,69 @@ export const Header: React.FC<HeaderProps> = ({
                     </button>
                   )}
 
+                  {currentUser.isAdmin && onSetUserAdmin && users.length > 0 && (
+                    <div className="border-t border-white/[0.1] pt-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setManageAdminsOpen((v) => !v)}
+                        className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-xs text-white/80 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2">
+                          <ShieldCheck className="h-3.5 w-3.5 text-[#5AC8FA]" />
+                          <span>{t.header.manageAdmins}</span>
+                        </span>
+                        <ChevronDown
+                          className={`h-3.5 w-3.5 text-white/50 transition-transform ${
+                            manageAdminsOpen ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </button>
+
+                      {manageAdminsOpen && (
+                        <div className="mt-1 max-h-44 space-y-1 overflow-y-auto px-1 pb-1">
+                          {users.map((u) => {
+                            const isSelf = u.id === currentUser.id;
+                            const isMemberAdmin = Boolean(u.isAdmin || isSelf);
+                            return (
+                              <div
+                                key={u.id}
+                                className="flex items-center justify-between gap-2 rounded-xl bg-white/[0.03] px-2 py-1.5 text-[11px]"
+                              >
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  <UserAvatar user={u} size="xs" />
+                                  <span className="truncate text-white/85">{u.name}</span>
+                                </span>
+                                {isSelf ? (
+                                  <span className="shrink-0 rounded-md bg-[#0A84FF]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#5AC8FA]">
+                                    {t.header.youBadge}
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => onSetUserAdmin(u.id, !isMemberAdmin)}
+                                    className={`shrink-0 rounded-lg border px-2 py-0.5 text-[10px] font-semibold transition-colors cursor-pointer ${
+                                      isMemberAdmin
+                                        ? 'border-red-400/35 bg-red-500/15 text-red-200 hover:bg-red-500/25'
+                                        : 'border-[#5AC8FA]/35 bg-[#0A84FF]/15 text-[#5AC8FA] hover:bg-[#0A84FF]/30 hover:text-white'
+                                    }`}
+                                  >
+                                    {isMemberAdmin ? t.header.removeAdmin : t.header.makeAdmin}
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="border-t border-white/[0.1] pt-1.5">
                     <button
                       type="button"
                       onClick={() => {
                         setUserMenuOpen(false);
+                        setManageAdminsOpen(false);
                         onSignOut();
                       }}
                       className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs text-red-300 hover:bg-red-500/15 cursor-pointer"
