@@ -1,8 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownUp,
+  Award,
   Check,
+  Eye,
   Film,
+  GitFork,
   Globe,
   GripVertical,
   LayoutGrid,
@@ -11,7 +14,9 @@ import {
   RotateCcw,
   Rows3,
   Search,
+  Sparkles,
   Star,
+  Trophy,
   X,
 } from 'lucide-react';
 import { COPY } from '../lib/i18n';
@@ -19,6 +24,7 @@ import { DiscoveredMovie, discoverMoviesFromOpenDbs } from '../lib/movieDiscover
 import {
   Criterion,
   Language,
+  MemberListMode,
   Movie,
   MovieCollection,
   MovieRating,
@@ -26,6 +32,7 @@ import {
   UserProfile,
   ViewMode,
 } from '../types';
+import { UserAvatar } from './UserAvatar';
 
 interface FilterToolbarProps {
   lang: Language;
@@ -38,9 +45,13 @@ interface FilterToolbarProps {
   onViewModeChange: (mode: ViewMode) => void;
   criteria: Criterion[];
   users: UserProfile[];
+  currentUser: UserProfile;
   ratings: MovieRating[];
-  selectedRaterUserId: string | null;
-  onSelectRater: (userId: string | null) => void;
+  memberWeightedScoreMap: Record<string, Record<string, number>>;
+  selectedMemberId: string | null;
+  memberListMode: MemberListMode;
+  onSelectMember: (userId: string | null, mode?: MemberListMode) => void;
+  onChangeMemberListMode: (mode: MemberListMode) => void;
   existingMovies: Movie[];
   filteredCount: number;
   totalCount: number;
@@ -63,9 +74,13 @@ export const FilterToolbar: React.FC<FilterToolbarProps> = ({
   onViewModeChange,
   criteria,
   users,
+  currentUser,
   ratings,
-  selectedRaterUserId,
-  onSelectRater,
+  memberWeightedScoreMap,
+  selectedMemberId,
+  memberListMode,
+  onSelectMember,
+  onChangeMemberListMode,
   existingMovies,
   filteredCount,
   totalCount,
@@ -78,15 +93,101 @@ export const FilterToolbar: React.FC<FilterToolbarProps> = ({
 }) => {
   const t = COPY[lang].toolbar;
 
-  // Build list of members who have rated at least one movie
+  // Build activity stats per club member (rated, medals, top10 candidates, watched, recommended)
   const raterCounts: Record<string, number> = {};
+  const medalCounts: Record<string, number> = {};
+  const top10SetByUser: Record<string, Set<string>> = {};
+  const addTop10Candidate = (uid: string, mid: string) => {
+    if (!top10SetByUser[uid]) top10SetByUser[uid] = new Set();
+    top10SetByUser[uid].add(mid);
+  };
   for (const r of ratings) {
-    raterCounts[r.userId] = (raterCounts[r.userId] || 0) + 1;
+    const hasScore = memberWeightedScoreMap[r.userId]?.[r.movieId] !== undefined;
+    if (hasScore) {
+      raterCounts[r.userId] = (raterCounts[r.userId] || 0) + 1;
+      addTop10Candidate(r.userId, r.movieId);
+    }
+    if (r.medalOfHonour) {
+      medalCounts[r.userId] = (medalCounts[r.userId] || 0) + 1;
+      addTop10Candidate(r.userId, r.movieId);
+    }
   }
+
+  const watchedCounts: Record<string, number> = {};
+  const recommendedCounts: Record<string, number> = {};
+  const recommendedSetByUser: Record<string, Set<string>> = {};
+  const addRecommended = (uid: string, mid: string) => {
+    if (!recommendedSetByUser[uid]) recommendedSetByUser[uid] = new Set();
+    if (!recommendedSetByUser[uid].has(mid)) {
+      recommendedSetByUser[uid].add(mid);
+      recommendedCounts[uid] = (recommendedCounts[uid] || 0) + 1;
+    }
+  };
+  for (const m of existingMovies) {
+    for (const uid of m.watchedBy) {
+      watchedCounts[uid] = (watchedCounts[uid] || 0) + 1;
+    }
+    if (m.addedByUserId) {
+      addRecommended(m.addedByUserId, m.id);
+    }
+  }
+  for (const r of ratings) {
+    if (r.medalOfHonour) {
+      addRecommended(r.userId, r.movieId);
+    }
+  }
+  for (const [uid, scoreByMovie] of Object.entries(memberWeightedScoreMap)) {
+    for (const [mid, score] of Object.entries(scoreByMovie)) {
+      if (score >= 4.5) {
+        addRecommended(uid, mid);
+      }
+    }
+  }
+
   const activeRaters = users
     .filter((u) => (raterCounts[u.id] || 0) > 0)
     .map((u) => ({ user: u, count: raterCounts[u.id] || 0 }))
     .sort((a, b) => b.count - a.count);
+
+  // Include every member with any rating, medal, watch, or recommendation + current user
+  const memberMap = new Map<string, UserProfile>();
+  for (const u of users) {
+    const totalActivity =
+      (raterCounts[u.id] || 0) +
+      (medalCounts[u.id] || 0) +
+      (watchedCounts[u.id] || 0) +
+      (recommendedCounts[u.id] || 0);
+    if (totalActivity > 0 || u.id === currentUser.id) {
+      memberMap.set(u.id, u);
+    }
+  }
+  if (!memberMap.has(currentUser.id)) {
+    memberMap.set(currentUser.id, currentUser);
+  }
+
+  const activeMembers = Array.from(memberMap.values())
+    .map((user) => ({
+      user,
+      rated: raterCounts[user.id] || 0,
+      medals: medalCounts[user.id] || 0,
+      top10Count: top10SetByUser[user.id]?.size || 0,
+      watched: watchedCounts[user.id] || 0,
+      recommended: recommendedCounts[user.id] || 0,
+      total:
+        (raterCounts[user.id] || 0) +
+        (medalCounts[user.id] || 0) +
+        (watchedCounts[user.id] || 0) +
+        (recommendedCounts[user.id] || 0),
+    }))
+    .sort((a, b) => {
+      if (a.user.id === currentUser.id && b.user.id !== currentUser.id) return -1;
+      if (b.user.id === currentUser.id && a.user.id !== currentUser.id) return 1;
+      return b.total - a.total;
+    });
+
+  const selectedMemberEntry = selectedMemberId
+    ? activeMembers.find((entry) => entry.user.id === selectedMemberId) || null
+    : null;
 
   const [discoveryOpen, setDiscoveryOpen] = useState(false);
   const [discovering, setDiscovering] = useState(false);
@@ -247,6 +348,18 @@ export const FilterToolbar: React.FC<FilterToolbarProps> = ({
             >
               <Rows3 className="h-3.5 w-3.5" />
               <span>{t.grouped}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onViewModeChange('graph')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                viewMode === 'graph'
+                  ? 'bg-[#0A84FF]/30 text-white shadow-[inset_0_1px_0_rgba(90,200,250,0.3)]'
+                  : 'text-white/55 hover:text-white/90'
+              }`}
+            >
+              <GitFork className="h-3.5 w-3.5" />
+              <span>{t.graph}</span>
             </button>
           </div>
         </div>
@@ -446,6 +559,9 @@ export const FilterToolbar: React.FC<FilterToolbarProps> = ({
               <option value="smart_score" className="bg-[#0F1522]">
                 {t.sortSmart}
               </option>
+              <option value="medals_desc" className="bg-[#0F1522]">
+                {t.sortMedals}
+              </option>
               <option value="imdb_desc" className="bg-[#0F1522]">
                 {t.sortImdb}
               </option>
@@ -496,43 +612,210 @@ export const FilterToolbar: React.FC<FilterToolbarProps> = ({
         </div>
       </div>
 
-      {/* Member ratings quick-filter bar */}
-      {activeRaters.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="text-[11px] font-medium text-white/50">{t.filterByPerson}</span>
-          <button
-            type="button"
-            onClick={() => onSelectRater(null)}
-            className={`rounded-xl border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-              selectedRaterUserId === null
-                ? 'border-[#0A84FF]/50 bg-[#0A84FF]/20 text-white'
-                : 'border-white/[0.1] bg-white/[0.04] text-white/65 hover:bg-white/[0.09] hover:text-white'
-            }`}
-          >
-            {t.allMembers}
-          </button>
-          {activeRaters.map(({ user, count }) => {
-            const active = selectedRaterUserId === user.id;
-            return (
-              <button
-                key={user.id}
-                type="button"
-                onClick={() => onSelectRater(active ? null : user.id)}
-                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                  active
-                    ? 'border-[#5AC8FA]/60 bg-[#0A84FF]/25 text-white'
-                    : 'border-white/[0.1] bg-white/[0.04] text-white/75 hover:border-white/25 hover:bg-white/[0.09] hover:text-white'
-                }`}
-              >
-                <span
-                  className="h-2 w-2 rounded-full shrink-0"
-                  style={{ backgroundColor: user.color }}
-                />
-                <span>{user.name}</span>
-                <span className="font-mono text-[10px] text-white/50 tabular-nums">{count}</span>
-              </button>
-            );
-          })}
+      {/* Club Members & Personal Lists quick-filter bar */}
+      {activeMembers.length > 0 && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-[11px] font-medium text-white/50">{t.filterByPerson}</span>
+            <button
+              type="button"
+              onClick={() => onSelectMember(null)}
+              className={`rounded-xl border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                selectedMemberId === null
+                  ? 'border-[#0A84FF]/50 bg-[#0A84FF]/20 text-white'
+                  : 'border-white/[0.1] bg-white/[0.04] text-white/65 hover:bg-white/[0.09] hover:text-white'
+              }`}
+            >
+              {t.allMembers}
+            </button>
+
+            {/* 1-click "My Top 10" & "My Medals" personal list shortcuts */}
+            <button
+              type="button"
+              onClick={() =>
+                onSelectMember(
+                  selectedMemberId === currentUser.id && memberListMode === 'top10'
+                    ? null
+                    : currentUser.id,
+                  'top10'
+                )
+              }
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                selectedMemberId === currentUser.id && memberListMode === 'top10'
+                  ? 'border-[#FFD60A]/60 bg-[#FFD60A]/20 text-[#FFD60A]'
+                  : 'border-[#FFD60A]/25 bg-[#FFD60A]/[0.07] text-[#FFD60A]/90 hover:border-[#FFD60A]/45 hover:bg-[#FFD60A]/15'
+              }`}
+            >
+              <Trophy className="h-3 w-3" />
+              <span>{t.myTop10}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onSelectMember(
+                  selectedMemberId === currentUser.id && memberListMode === 'honoured'
+                    ? null
+                    : currentUser.id,
+                  'honoured'
+                )
+              }
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
+                selectedMemberId === currentUser.id && memberListMode === 'honoured'
+                  ? 'border-[#FFD60A]/70 bg-gradient-to-r from-[#FFD60A]/28 to-[#FF9F0A]/22 text-[#FFD60A]'
+                  : 'border-[#FFD60A]/25 bg-[#FFD60A]/[0.06] text-[#FFE57F]/90 hover:border-[#FFD60A]/50 hover:bg-[#FFD60A]/15'
+              }`}
+            >
+              <Award className="h-3 w-3" />
+              <span>{t.myMedals}</span>
+              {(medalCounts[currentUser.id] || 0) > 0 && (
+                <span className="font-mono text-[10px] opacity-80 tabular-nums">
+                  {medalCounts[currentUser.id]}
+                </span>
+              )}
+            </button>
+
+            {activeMembers.map(({ user, rated, medals, watched, recommended }) => {
+              const active = selectedMemberId === user.id;
+              const badgeCount =
+                rated > 0 ? rated : medals > 0 ? medals : watched > 0 ? watched : recommended;
+              return (
+                <button
+                  key={user.id}
+                  type="button"
+                  onClick={() => {
+                    if (active) {
+                      onSelectMember(null);
+                    } else {
+                      const defaultMode: MemberListMode =
+                        rated > 0
+                          ? 'top10'
+                          : medals > 0
+                          ? 'honoured'
+                          : watched > 0
+                          ? 'watched'
+                          : 'recommended';
+                      onSelectMember(user.id, defaultMode);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                    active
+                      ? 'border-[#5AC8FA]/60 bg-[#0A84FF]/25 text-white'
+                      : 'border-white/[0.1] bg-white/[0.04] text-white/75 hover:border-white/25 hover:bg-white/[0.09] hover:text-white'
+                  }`}
+                >
+                  {user.avatarUrl ? (
+                    <UserAvatar user={user} size="xs" />
+                  ) : (
+                    <span
+                      className="h-2 w-2 rounded-full shrink-0"
+                      style={{ backgroundColor: user.color }}
+                    />
+                  )}
+                  <span>{user.name}</span>
+                  {badgeCount > 0 && (
+                    <span className="font-mono text-[10px] text-white/50 tabular-nums">
+                      {badgeCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Member Spotlight Panel (Top 10 / Rated / Watched / Recommended) */}
+          {selectedMemberEntry && (
+            <div className="apple-glass-subtle flex flex-col gap-3 rounded-2xl border-[#5AC8FA]/25 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-center gap-3 min-w-0">
+                <UserAvatar user={selectedMemberEntry.user} size="lg" />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate text-sm font-bold text-white">
+                      {selectedMemberEntry.user.name}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onSelectMember(null)}
+                      className="text-[11px] font-medium text-[#5AC8FA] hover:text-white cursor-pointer whitespace-nowrap"
+                    >
+                      · {t.clearMember}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-white/55 truncate">
+                    {memberListMode === 'top10'
+                      ? t.memberTop10Hint(selectedMemberEntry.user.name)
+                      : memberListMode === 'honoured'
+                      ? t.memberHonouredHint(selectedMemberEntry.user.name)
+                      : memberListMode === 'rated'
+                      ? t.memberRatedHint(selectedMemberEntry.user.name)
+                      : memberListMode === 'watched'
+                      ? t.memberWatchedHint(selectedMemberEntry.user.name)
+                      : t.memberRecommendedHint}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    {
+                      id: 'top10',
+                      label: t.memberTop10,
+                      count: Math.min(10, selectedMemberEntry.top10Count),
+                      icon: Trophy,
+                    },
+                    {
+                      id: 'honoured',
+                      label: t.memberHonoured,
+                      count: selectedMemberEntry.medals,
+                      icon: Award,
+                    },
+                    {
+                      id: 'rated',
+                      label: t.memberRated,
+                      count: selectedMemberEntry.rated,
+                      icon: Star,
+                    },
+                    {
+                      id: 'watched',
+                      label: t.memberWatched,
+                      count: selectedMemberEntry.watched,
+                      icon: Eye,
+                    },
+                    {
+                      id: 'recommended',
+                      label: t.memberRecommended,
+                      count: selectedMemberEntry.recommended,
+                      icon: Sparkles,
+                    },
+                  ] as const
+                ).map((tab) => {
+                  const Icon = tab.icon;
+                  const active = memberListMode === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => onChangeMemberListMode(tab.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                        active
+                          ? tab.id === 'top10' || tab.id === 'honoured'
+                            ? 'border-[#FFD60A]/60 bg-[#FFD60A]/20 text-[#FFD60A]'
+                            : 'border-[#5AC8FA]/55 bg-[#0A84FF]/25 text-white'
+                          : 'border-white/[0.1] bg-black/20 text-white/65 hover:bg-white/[0.08] hover:text-white'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      <span>{tab.label}</span>
+                      <span className="font-mono text-[10px] opacity-70 tabular-nums">
+                        {tab.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

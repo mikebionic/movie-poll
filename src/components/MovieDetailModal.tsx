@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Award,
   Check,
   ExternalLink,
   Eye,
   Film,
   FolderHeart,
+  GitFork,
   Languages,
   Pencil,
   Star,
@@ -13,12 +15,15 @@ import {
   X,
 } from 'lucide-react';
 import { COPY, getMovieDisplayText } from '../lib/i18n';
+import { ExternalPlotSuggestion } from '../lib/movieConnectionsApi';
 import {
   Category,
   Criterion,
   Language,
+  MemberListMode,
   Movie,
   MovieCollection,
+  MovieConnection,
   MovieRating,
   SmartScoreBreakdown,
   UserProfile,
@@ -28,10 +33,16 @@ import {
   getNormalizedWeights,
   getPosterFallbackPalette,
 } from '../utils/smartScore';
+import { UserAvatar } from './UserAvatar';
+import { SimilarityGraph } from './SimilarityGraph';
 
 interface MovieDetailModalProps {
   lang: Language;
   movie: Movie;
+  allMovies: Movie[];
+  allRatings: MovieRating[];
+  connections: MovieConnection[];
+  smartScoresByMovieId: Record<string, SmartScoreBreakdown>;
   categories: Category[];
   collections: MovieCollection[];
   criteria: Criterion[];
@@ -40,18 +51,47 @@ interface MovieDetailModalProps {
   ratings: MovieRating[];
   breakdown: SmartScoreBreakdown;
   initialFocusRating?: boolean;
+  initialFocusConnections?: boolean;
   onClose: () => void;
   onToggleWatched: (movieId: string) => void;
-  onSaveRating: (movieId: string, scores: Record<string, number>, comment: string) => void;
+  onToggleMedalOfHonour: (movieId: string) => void;
+  onSaveRating: (
+    movieId: string,
+    scores: Record<string, number>,
+    comment: string,
+    medalOfHonour?: boolean
+  ) => void;
   onDeleteRating: (movieId: string) => void;
   onUpdateMovie: (movieId: string, patch: Partial<Omit<Movie, 'id' | 'createdAt'>>) => void;
   onDeleteMovie: (movieId: string) => void;
   onToggleMovieInCollection: (collectionId: string, movieId: string) => void;
+  onSelectMember?: (userId: string, mode?: MemberListMode) => void;
+  onSelectMovie?: (movieId: string) => void;
+  onOpenInGraph?: (movieId: string) => void;
+  onSaveConnections?: (
+    items: Array<{
+      sourceMovieId: string;
+      targetMovieId: string;
+      strength: number;
+      connectionType: MovieConnection['connectionType'];
+      reason: string;
+      reasonRu?: string;
+      sourceKind: MovieConnection['sourceKind'];
+    }>
+  ) => Promise<void> | void;
+  onAddExternalAndLink?: (
+    sourceMovieId: string,
+    suggestion: ExternalPlotSuggestion
+  ) => Promise<void>;
 }
 
 export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
   lang,
   movie,
+  allMovies,
+  allRatings,
+  connections,
+  smartScoresByMovieId,
   categories,
   collections,
   criteria,
@@ -60,13 +100,20 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
   ratings,
   breakdown,
   initialFocusRating = false,
+  initialFocusConnections = false,
   onClose,
   onToggleWatched,
+  onToggleMedalOfHonour,
   onSaveRating,
   onDeleteRating,
   onUpdateMovie,
   onDeleteMovie,
   onToggleMovieInCollection,
+  onSelectMember,
+  onSelectMovie,
+  onOpenInGraph,
+  onSaveConnections,
+  onAddExternalAndLink,
 }) => {
   const t = COPY[lang].detail;
   const display = getMovieDisplayText(movie, lang);
@@ -101,22 +148,101 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
   const [editNote, setEditNote] = useState(movie.note || '');
   const [confirmDelete, setConfirmDelete] = useState(false);
 
+  const modalBodyRef = useRef<HTMLDivElement>(null);
   const ratingSectionRef = useRef<HTMLDivElement>(null);
+  const graphSectionRef = useRef<HTMLDivElement>(null);
+  const isRatingDirtyRef = useRef(false);
+  const prevMovieIdRef = useRef(movie.id);
+  const prevUserIdRef = useRef(currentUser.id);
+  const prevRatingSigRef = useRef<string>(
+    myExistingRating
+      ? `${myExistingRating.id}::${myExistingRating.updatedAt}::${JSON.stringify(myExistingRating.scores)}::${myExistingRating.comment}`
+      : 'none'
+  );
+
+  const myRatingSig = myExistingRating
+    ? `${myExistingRating.id}::${myExistingRating.updatedAt}::${JSON.stringify(myExistingRating.scores)}::${myExistingRating.comment}`
+    : 'none';
+
+  // Only re-hydrate rating draft when switching movies, or when untouched and user/saved rating actually changes.
+  // Background Realtime syncs or new `criteria` array references NEVER overwrite the user's in-progress scores/comment.
+  useEffect(() => {
+    const movieChanged = prevMovieIdRef.current !== movie.id;
+    const userChanged = prevUserIdRef.current !== currentUser.id;
+    const ratingChanged = prevRatingSigRef.current !== myRatingSig;
+
+    if (movieChanged) {
+      prevMovieIdRef.current = movie.id;
+      prevUserIdRef.current = currentUser.id;
+      prevRatingSigRef.current = myRatingSig;
+      isRatingDirtyRef.current = false;
+
+      const next: Record<string, number> = {};
+      for (const c of criteria) {
+        next[c.id] = myExistingRating?.scores[c.id] ?? 4;
+      }
+      setScores(next);
+      setComment(myExistingRating?.comment ?? '');
+      setSavedFeedback(false);
+      setImgError(false);
+      setEditing(false);
+      setConfirmDelete(false);
+      setEditTitle(movie.title);
+      setEditTitleRu(movie.titleRu || '');
+      setEditDirector(movie.director || '');
+      setEditYear(movie.year ? String(movie.year) : '');
+      setEditRuntime(movie.runtimeMinutes ? String(movie.runtimeMinutes) : '');
+      setEditExtRating(movie.externalRating || '');
+      setEditExtSource(movie.externalRatingSource || '');
+      setEditPoster(movie.posterUrl || '');
+      setEditDesc(movie.description);
+      setEditDescRu(movie.descriptionRu || '');
+      setEditNote(movie.note || '');
+      return;
+    }
+
+    if (!isRatingDirtyRef.current && (userChanged || ratingChanged)) {
+      prevUserIdRef.current = currentUser.id;
+      prevRatingSigRef.current = myRatingSig;
+      const next: Record<string, number> = {};
+      for (const c of criteria) {
+        next[c.id] = myExistingRating?.scores[c.id] ?? 4;
+      }
+      setScores(next);
+      setComment(myExistingRating?.comment ?? '');
+      return;
+    }
+
+    // If user already started editing, preserve all their choices and only fill any newly added criterion IDs
+    setScores((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const c of criteria) {
+        if (next[c.id] === undefined) {
+          next[c.id] = myExistingRating?.scores[c.id] ?? 4;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [currentUser.id, movie, myExistingRating, myRatingSig, criteria]);
+
+  const scrollToSection = (sectionEl: HTMLDivElement | null) => {
+    if (!sectionEl || !modalBodyRef.current) return;
+    const container = modalBodyRef.current;
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = sectionEl.getBoundingClientRect();
+    const offsetTop = targetRect.top - containerRect.top + container.scrollTop - 16;
+    container.scrollTo({ top: Math.max(0, offsetTop), behavior: 'smooth' });
+  };
 
   useEffect(() => {
-    const next: Record<string, number> = {};
-    for (const c of criteria) {
-      next[c.id] = myExistingRating?.scores[c.id] ?? 4;
+    if (initialFocusConnections && graphSectionRef.current) {
+      scrollToSection(graphSectionRef.current);
+    } else if (initialFocusRating && ratingSectionRef.current) {
+      scrollToSection(ratingSectionRef.current);
     }
-    setScores(next);
-    setComment(myExistingRating?.comment ?? '');
-  }, [currentUser.id, movie.id, myExistingRating, criteria]);
-
-  useEffect(() => {
-    if (initialFocusRating && ratingSectionRef.current) {
-      ratingSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-  }, [initialFocusRating]);
+  }, [initialFocusRating, initialFocusConnections, movie.id]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -129,17 +255,27 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
   const normalizedWeights = getNormalizedWeights(criteria);
   const previewWeightedScore = computeSingleRatingWeightedScore(scores, criteria);
   const isWatchedByMe = movie.watchedBy.includes(currentUser.id);
+  const hasMyMedal = Boolean(myExistingRating?.medalOfHonour);
 
   const watchedUsers = movie.watchedBy
     .map((id) => users.find((u) => u.id === id))
     .filter((u): u is UserProfile => Boolean(u));
+
+  const medalUsers = ratings
+    .filter((r) => Boolean(r.medalOfHonour))
+    .map((r) => users.find((u) => u.id === r.userId))
+    .filter((u): u is UserProfile => Boolean(u));
+
+  const addedByUser = movie.addedByUserId
+    ? users.find((u) => u.id === movie.addedByUserId)
+    : undefined;
 
   const palette = getPosterFallbackPalette(movie.id + movie.title);
   const hasPoster = Boolean(movie.posterUrl && !imgError);
 
   const handleRatingSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onSaveRating(movie.id, scores, comment);
+    onSaveRating(movie.id, scores, comment, hasMyMedal);
     setSavedFeedback(true);
     setTimeout(() => setSavedFeedback(false), 1800);
   };
@@ -210,6 +346,18 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {allMovies.length > 1 && (
+              <button
+                type="button"
+                onClick={() => scrollToSection(graphSectionRef.current)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-[#5AC8FA]/35 bg-[#0A84FF]/15 px-3 text-xs font-semibold text-[#5AC8FA] transition-colors hover:bg-[#0A84FF]/28 hover:text-white cursor-pointer"
+                title={t.connectionsBtn}
+              >
+                <GitFork className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{t.connectionsBtn}</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setEditing((v) => !v)}
@@ -267,7 +415,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
         </div>
 
         {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto p-6">
+        <div ref={modalBodyRef} className="flex-1 overflow-y-auto p-6">
           <div className="grid grid-cols-1 gap-7 lg:grid-cols-12">
             {/* Left column */}
             <div className="space-y-5 lg:col-span-4">
@@ -306,7 +454,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                 </div>
               </div>
 
-              {/* Watched action & Watched by */}
+              {/* Watched & Medal of Honour Actions */}
               <div className="space-y-3 border-b border-white/[0.1] pb-5">
                 <button
                   type="button"
@@ -321,6 +469,47 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                   <span>{isWatchedByMe ? t.watchedAlready : t.markWatched}</span>
                 </button>
 
+                <button
+                  type="button"
+                  onClick={() => onToggleMedalOfHonour(movie.id)}
+                  aria-pressed={hasMyMedal}
+                  className={`flex w-full items-center justify-center gap-2 rounded-2xl border px-4 py-2.5 text-sm font-semibold transition-all cursor-pointer ${
+                    hasMyMedal
+                      ? 'border-[#FFD60A]/65 bg-gradient-to-r from-[#FFD60A]/25 via-[#FF9F0A]/20 to-[#FFD60A]/15 text-[#FFD60A] shadow-[0_6px_22px_rgba(255,214,10,0.22)] hover:from-[#FFD60A]/32 hover:to-[#FF9F0A]/25'
+                      : 'border-[#FFD60A]/25 bg-[#FFD60A]/[0.05] text-[#FFE57F]/85 hover:border-[#FFD60A]/50 hover:bg-[#FFD60A]/12 hover:text-[#FFD60A]'
+                  }`}
+                >
+                  <Award className={`h-4 w-4 ${hasMyMedal ? 'stroke-[2.5]' : ''}`} />
+                  <span>{hasMyMedal ? t.medalActive : t.medalAction}</span>
+                </button>
+
+                {medalUsers.length > 0 && (
+                  <div>
+                    <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-[#FFD60A]">
+                      <Award className="h-3.5 w-3.5" />
+                      <span>{t.medalRecipients(medalUsers.length)}</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {medalUsers.map((u) => (
+                        <button
+                          key={u.id}
+                          type="button"
+                          onClick={() => {
+                            if (onSelectMember) {
+                              onSelectMember(u.id, 'honoured');
+                              onClose();
+                            }
+                          }}
+                          className="flex items-center gap-1.5 rounded-lg border border-[#FFD60A]/30 bg-[#FFD60A]/[0.08] px-2 py-0.5 text-xs text-[#FFE57F] transition-colors hover:bg-[#FFD60A]/18 cursor-pointer"
+                        >
+                          <UserAvatar user={u} size="xs" />
+                          <span>{u.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <div className="mb-2 text-xs font-medium text-white/55">
                     {t.watchedByCount(watchedUsers.length, users.length)}
@@ -328,15 +517,20 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                   {watchedUsers.length > 0 ? (
                     <div className="flex flex-wrap gap-2">
                       {watchedUsers.map((u) => (
-                        <div key={u.id} className="flex items-center gap-1.5 text-xs text-white/90">
-                          <span
-                            className="flex h-5 w-5 items-center justify-center rounded-full text-[9px] font-bold text-white"
-                            style={{ backgroundColor: u.color }}
-                          >
-                            {u.initials}
-                          </span>
+                        <button
+                          key={u.id}
+                          type="button"
+                          onClick={() => {
+                            if (onSelectMember) {
+                              onSelectMember(u.id, 'watched');
+                              onClose();
+                            }
+                          }}
+                          className="flex items-center gap-1.5 rounded-lg px-1.5 py-0.5 text-xs text-white/90 transition-colors hover:bg-white/[0.08] cursor-pointer"
+                        >
+                          <UserAvatar user={u} size="sm" />
                           <span>{u.name}</span>
-                        </div>
+                        </button>
                       ))}
                     </div>
                   ) : (
@@ -597,6 +791,25 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                             <span className="text-white/80">{movie.note}</span>
                           </>
                         )}
+                        {addedByUser && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (onSelectMember) {
+                                  onSelectMember(addedByUser.id, 'recommended');
+                                  onClose();
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 text-white/80 transition-colors hover:text-[#5AC8FA] cursor-pointer"
+                            >
+                              <span>{t.recommendedBy}</span>
+                              <UserAvatar user={addedByUser} size="xs" />
+                              <span className="font-medium text-white">{addedByUser.name}</span>
+                            </button>
+                          </>
+                        )}
                       </div>
                     </div>
 
@@ -709,12 +922,7 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
               <div ref={ratingSectionRef} className="apple-glass-subtle rounded-2xl p-5">
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
-                    <span
-                      className="flex h-7 w-7 items-center justify-center rounded-full text-[11px] font-bold text-white"
-                      style={{ backgroundColor: currentUser.color }}
-                    >
-                      {currentUser.initials}
-                    </span>
+                    <UserAvatar user={currentUser} size="lg" />
                     <div>
                       <h3 className="text-sm font-semibold text-white">
                         {myExistingRating
@@ -756,9 +964,10 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                                 <button
                                   key={num}
                                   type="button"
-                                  onClick={() =>
-                                    setScores((prev) => ({ ...prev, [crit.id]: num }))
-                                  }
+                                  onClick={() => {
+                                    isRatingDirtyRef.current = true;
+                                    setScores((prev) => ({ ...prev, [crit.id]: num }));
+                                  }}
                                   className={`flex h-9 w-10 items-center justify-center rounded-xl border font-mono text-xs font-bold tabular-nums transition-all cursor-pointer ${
                                     active
                                       ? 'border-[#5AC8FA] bg-[#0A84FF] text-white shadow-[0_4px_14px_rgba(10,132,255,0.4)]'
@@ -777,6 +986,49 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                     })}
                   </div>
 
+                  {/* Medal of Honour special distinction toggle */}
+                  <button
+                    type="button"
+                    onClick={() => onToggleMedalOfHonour(movie.id)}
+                    aria-pressed={hasMyMedal}
+                    className={`flex w-full items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-left transition-all cursor-pointer ${
+                      hasMyMedal
+                        ? 'border-[#FFD60A]/60 bg-gradient-to-r from-[#FFD60A]/22 via-[#FF9F0A]/15 to-transparent shadow-[0_6px_24px_rgba(255,214,10,0.16)]'
+                        : 'border-white/[0.12] bg-black/20 hover:border-[#FFD60A]/40 hover:bg-[#FFD60A]/[0.06]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
+                          hasMyMedal
+                            ? 'border-[#FFD60A]/70 bg-[#FFD60A]/25 text-[#FFD60A]'
+                            : 'border-white/[0.12] bg-white/[0.05] text-white/55'
+                        }`}
+                      >
+                        <Award className={`h-5 w-5 ${hasMyMedal ? 'stroke-[2.3]' : ''}`} />
+                      </span>
+                      <div className="min-w-0">
+                        <div
+                          className={`text-xs font-bold ${
+                            hasMyMedal ? 'text-[#FFD60A]' : 'text-white/90'
+                          }`}
+                        >
+                          {hasMyMedal ? t.medalActive : t.medalTitle}
+                        </div>
+                        <p className="text-[11px] text-white/55">{t.medalHint}</p>
+                      </div>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-xl border px-2.5 py-1 text-[11px] font-semibold ${
+                        hasMyMedal
+                          ? 'border-[#FFD60A]/60 bg-[#FFD60A] text-[#111520]'
+                          : 'border-white/[0.14] bg-white/[0.06] text-white/75'
+                      }`}
+                    >
+                      {hasMyMedal ? '★ ON' : '+ Award'}
+                    </span>
+                  </button>
+
                   <div>
                     <label
                       htmlFor="rating-comment"
@@ -788,7 +1040,10 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                       id="rating-comment"
                       rows={2}
                       value={comment}
-                      onChange={(e) => setComment(e.target.value)}
+                      onChange={(e) => {
+                        isRatingDirtyRef.current = true;
+                        setComment(e.target.value);
+                      }}
                       placeholder={t.commentPlaceholder}
                       className="apple-input w-full rounded-2xl px-3.5 py-2.5 text-sm"
                     />
@@ -798,7 +1053,14 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                     {myExistingRating ? (
                       <button
                         type="button"
-                        onClick={() => onDeleteRating(movie.id)}
+                        onClick={() => {
+                          isRatingDirtyRef.current = false;
+                          const resetScores: Record<string, number> = {};
+                          for (const c of criteria) resetScores[c.id] = 4;
+                          setScores(resetScores);
+                          setComment('');
+                          onDeleteRating(movie.id);
+                        }}
                         className="text-xs font-medium text-white/50 hover:text-red-300 cursor-pointer"
                       >
                         {t.deleteRating}
@@ -824,6 +1086,46 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                 </form>
               </div>
 
+              {/* Obsidian-style Similar Movies, Plot Connections & External Recommendations */}
+              {allMovies.length > 1 && (
+                <div ref={graphSectionRef}>
+                  <SimilarityGraph
+                    lang={lang}
+                    centerMovieId={movie.id}
+                    allMovies={allMovies}
+                    categories={categories}
+                    collections={collections}
+                    ratings={allRatings}
+                    criteria={criteria}
+                    connections={connections}
+                    smartScoresByMovieId={smartScoresByMovieId}
+                    currentUserId={currentUser.id}
+                    compact
+                    onFocusMovie={(nextId) => {
+                      if (onSelectMovie) {
+                        onSelectMovie(nextId);
+                        modalBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                      }
+                    }}
+                    onOpenMovieDetail={(nextMovie) => {
+                      if (onSelectMovie) {
+                        onSelectMovie(nextMovie.id);
+                        modalBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                      }
+                    }}
+                    onToggleWatched={onToggleWatched}
+                    onExpandFullGraph={(mid) => {
+                      if (onOpenInGraph) {
+                        onOpenInGraph(mid);
+                        onClose();
+                      }
+                    }}
+                    onSaveConnections={onSaveConnections}
+                    onAddExternalAndLink={onAddExternalAndLink}
+                  />
+                </div>
+              )}
+
               {/* Friends ratings & reviews */}
               <div>
                 <h3 className="mb-3 text-sm font-semibold text-white">
@@ -842,27 +1144,39 @@ export const MovieDetailModal: React.FC<MovieDetailModalProps> = ({
                       return (
                         <div key={rating.id} className="p-4">
                           <div className="flex items-start justify-between gap-3">
-                            <div className="flex items-center gap-2.5">
-                              <span
-                                className="flex h-7 w-7 items-center justify-center rounded-full text-[11px] font-bold text-white"
-                                style={{ backgroundColor: author?.color || '#64748B' }}
-                              >
-                                {author?.initials || '??'}
-                              </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (onSelectMember && author) {
+                                  onSelectMember(author.id, 'rated');
+                                  onClose();
+                                }
+                              }}
+                              className="flex items-center gap-2.5 text-left transition-opacity hover:opacity-85 cursor-pointer"
+                            >
+                              <UserAvatar user={author} size="lg" />
                               <div>
                                 <div className="text-xs font-semibold text-white">
                                   {author?.name || 'Member'}
                                 </div>
                                 <div className="text-[11px] text-white/45">{dateFormatted}</div>
                               </div>
-                            </div>
+                            </button>
 
-                            {weighted !== null && (
-                              <div className="flex items-center gap-1 font-mono text-sm font-bold tabular-nums text-[#5AC8FA]">
-                                <Star className="h-3.5 w-3.5 fill-[#5AC8FA] text-[#5AC8FA]" />
-                                <span>{weighted.toFixed(2)}</span>
-                              </div>
-                            )}
+                            <div className="flex items-center gap-2 shrink-0">
+                              {rating.medalOfHonour && (
+                                <span className="inline-flex items-center gap-1 rounded-lg border border-[#FFD60A]/50 bg-[#FFD60A]/15 px-2 py-0.5 text-[11px] font-bold text-[#FFD60A]">
+                                  <Award className="h-3 w-3 stroke-[2.4]" />
+                                  <span>{t.medalTitle}</span>
+                                </span>
+                              )}
+                              {weighted !== null && (
+                                <div className="flex items-center gap-1 font-mono text-sm font-bold tabular-nums text-[#5AC8FA]">
+                                  <Star className="h-3.5 w-3.5 fill-[#5AC8FA] text-[#5AC8FA]" />
+                                  <span>{weighted.toFixed(2)}</span>
+                                </div>
+                              )}
+                            </div>
                           </div>
 
                           <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-white/55">

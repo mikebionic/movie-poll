@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { INITIAL_SEED_STATE, SEED_CRITERIA } from '../data/seedData';
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { isSupabaseConfigured, supabase, supabaseKey, supabaseUrl } from '../lib/supabase';
 import {
   AppState,
   Category,
@@ -8,6 +8,7 @@ import {
   MediaType,
   Movie,
   MovieCollection,
+  MovieConnection,
   MovieRating,
   UserProfile,
 } from '../types';
@@ -15,6 +16,61 @@ import {
 const STORAGE_KEY = 'cinemapoll_state_v3';
 const USER_STORAGE_KEY = 'cinemapoll_active_user_v3';
 const GUEST_NAME_KEY = 'cinemapoll_guest_name_v1';
+const CONNECTIONS_CACHE_KEY = 'cinemapoll_connections_v1';
+const MEDAL_SCORE_KEY = '__medal_of_honour';
+
+function unpackScoresFromDb(rawScores: unknown): {
+  scores: Record<string, number>;
+  medalOfHonour: boolean;
+} {
+  const input =
+    rawScores && typeof rawScores === 'object' ? (rawScores as Record<string, unknown>) : {};
+  const medalOfHonour = Boolean(input[MEDAL_SCORE_KEY]);
+  const scores: Record<string, number> = {};
+  for (const [key, val] of Object.entries(input)) {
+    if (key === MEDAL_SCORE_KEY) continue;
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      scores[key] = val;
+    }
+  }
+  return { scores, medalOfHonour };
+}
+
+function packScoresForDb(
+  scores: Record<string, number>,
+  medalOfHonour?: boolean
+): Record<string, number> {
+  const packed: Record<string, number> = {};
+  for (const [key, val] of Object.entries(scores)) {
+    if (key === MEDAL_SCORE_KEY) continue;
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      packed[key] = val;
+    }
+  }
+  if (medalOfHonour) {
+    packed[MEDAL_SCORE_KEY] = 1;
+  }
+  return packed;
+}
+
+function loadCachedConnections(): MovieConnection[] {
+  try {
+    const raw = localStorage.getItem(CONNECTIONS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as MovieConnection[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedConnections(connections: MovieConnection[]) {
+  try {
+    localStorage.setItem(CONNECTIONS_CACHE_KEY, JSON.stringify(connections));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function createId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -45,6 +101,9 @@ function loadLocalState(): AppState {
       movies: parsed.movies,
       ratings: Array.isArray(parsed.ratings) ? parsed.ratings : [],
       collections: Array.isArray(parsed.collections) ? parsed.collections : [],
+      connections: Array.isArray(parsed.connections)
+        ? parsed.connections
+        : loadCachedConnections(),
     };
   } catch {
     return INITIAL_SEED_STATE;
@@ -140,6 +199,7 @@ export function useCinemaStore() {
   const [authUserMeta, setAuthUserMeta] = useState<{
     name: string;
     color: string;
+    avatarUrl?: string;
     email?: string;
     isAnonymous?: boolean;
   } | null>(null);
@@ -149,9 +209,10 @@ export function useCinemaStore() {
   const [dbError, setDbError] = useState<string | null>(null);
   const [supabaseAuthenticated, setSupabaseAuthenticated] = useState<boolean>(false);
   const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
+  const [connectionsTableReady, setConnectionsTableReady] = useState<boolean>(true);
 
   const resyncTimerRef = useRef<number | null>(null);
-  const anonDisabledRef = useRef<boolean>(false);
+  const profileEnsuredUidRef = useRef<string | null>(null);
 
   // Switch between local demo preview and hosted Supabase cleanly
   const enterLocalPreview = useCallback(() => {
@@ -199,6 +260,7 @@ export function useCinemaStore() {
         ratingsRes,
         watchedRes,
         collectionsRes,
+        connectionsRes,
       ] = await Promise.all([
         supabase.from('profiles').select('*'),
         supabase.from('categories').select('*').order('created_at', { ascending: true }),
@@ -207,6 +269,7 @@ export function useCinemaStore() {
         supabase.from('ratings').select('*'),
         supabase.from('watched').select('*'),
         supabase.from('collections').select('*').order('created_at', { ascending: true }),
+        supabase.from('movie_connections').select('*'),
       ]);
 
       const firstError =
@@ -243,6 +306,7 @@ export function useCinemaStore() {
         name: p.display_name,
         initials: getInitials(p.display_name),
         color: p.avatar_color || '#F59E0B',
+        avatarUrl: typeof p.avatar_url === 'string' && p.avatar_url.trim() ? p.avatar_url.trim() : undefined,
       }));
 
       const mappedCategories: Category[] = (categoriesRes.data || []).map((c) => ({
@@ -276,18 +340,23 @@ export function useCinemaStore() {
         note: m.note || undefined,
         categoryIds: Array.isArray(m.category_ids) ? m.category_ids : [],
         watchedBy: watchedMap[m.id] || [],
+        addedByUserId: m.added_by || undefined,
         manualOrder: m.manual_order ?? 0,
         createdAt: m.created_at,
       }));
 
-      const mappedRatings: MovieRating[] = (ratingsRes.data || []).map((r) => ({
-        id: r.id,
-        movieId: r.movie_id,
-        userId: r.user_id,
-        scores: r.scores || {},
-        comment: r.comment || '',
-        updatedAt: r.updated_at,
-      }));
+      const mappedRatings: MovieRating[] = (ratingsRes.data || []).map((r) => {
+        const { scores, medalOfHonour } = unpackScoresFromDb(r.scores);
+        return {
+          id: r.id,
+          movieId: r.movie_id,
+          userId: r.user_id,
+          scores,
+          comment: r.comment || '',
+          medalOfHonour,
+          updatedAt: r.updated_at,
+        };
+      });
 
       const mappedCollections: MovieCollection[] = (collectionsRes.data || []).map((col) => ({
         id: col.id,
@@ -296,6 +365,47 @@ export function useCinemaStore() {
         movieIds: Array.isArray(col.movie_ids) ? col.movie_ids : [],
       }));
 
+      let mappedConnections: MovieConnection[] = [];
+      const cachedConnections = loadCachedConnections();
+      if (connectionsRes.error) {
+        if (isMissingTableError(connectionsRes.error) || isPermissionDeniedError(connectionsRes.error)) {
+          setConnectionsTableReady(false);
+        }
+        mappedConnections = cachedConnections;
+      } else {
+        setConnectionsTableReady(true);
+        const dbConnections: MovieConnection[] = (connectionsRes.data || []).map((conn) => ({
+          id: conn.id,
+          sourceMovieId: conn.source_movie_id,
+          targetMovieId: conn.target_movie_id,
+          strength: conn.strength ?? 75,
+          connectionType:
+            (conn.connection_type as MovieConnection['connectionType']) || 'plot_motif',
+          reason: conn.reason || '',
+          reasonRu: conn.reason_ru || undefined,
+          sourceKind: (conn.source_kind as MovieConnection['sourceKind']) || 'wikidata',
+          createdBy: conn.created_by || undefined,
+          createdAt: conn.created_at,
+        }));
+        // Merge DB connections with locally discovered session connections (DB always wins on pair collision)
+        const pairMap = new Map<string, MovieConnection>();
+        for (const c of cachedConnections) {
+          const key =
+            c.sourceMovieId < c.targetMovieId
+              ? `${c.sourceMovieId}::${c.targetMovieId}`
+              : `${c.targetMovieId}::${c.sourceMovieId}`;
+          pairMap.set(key, c);
+        }
+        for (const c of dbConnections) {
+          const key =
+            c.sourceMovieId < c.targetMovieId
+              ? `${c.sourceMovieId}::${c.targetMovieId}`
+              : `${c.targetMovieId}::${c.sourceMovieId}`;
+          pairMap.set(key, c);
+        }
+        mappedConnections = Array.from(pairMap.values());
+      }
+
       setState({
         users: mappedUsers,
         categories: mappedCategories,
@@ -303,6 +413,7 @@ export function useCinemaStore() {
         movies: mappedMovies,
         ratings: mappedRatings,
         collections: mappedCollections,
+        connections: mappedConnections,
       });
     } catch (err) {
       setDbError(err instanceof Error ? err.message : 'Ошибка подключения к Supabase');
@@ -329,18 +440,41 @@ export function useCinemaStore() {
       const avatarColor =
         (typeof meta.avatar_color === 'string' && meta.avatar_color) ||
         pickAvatarColor(displayName + user.id);
+      const avatarUrl =
+        (typeof meta.avatar_url === 'string' && meta.avatar_url.trim()) ||
+        (typeof meta.picture === 'string' && meta.picture.trim()) ||
+        undefined;
       const isAnonymous = Boolean(user.is_anonymous || meta.is_anonymous_guest);
 
-      setAuthUserMeta({ name: displayName, color: avatarColor, email: user.email, isAnonymous });
+      setAuthUserMeta({
+        name: displayName,
+        color: avatarColor,
+        avatarUrl,
+        email: user.email,
+        isAnonymous,
+      });
 
-      await supabase.from('profiles').upsert(
-        {
-          id: user.id,
-          display_name: displayName,
-          avatar_color: avatarColor,
-        },
-        { onConflict: 'id' }
-      );
+      const payload: Record<string, unknown> = {
+        id: user.id,
+        display_name: displayName,
+        avatar_color: avatarColor,
+      };
+      if (avatarUrl) {
+        payload.avatar_url = avatarUrl;
+      }
+
+      const { error } = await supabase.from('profiles').upsert(payload, { onConflict: 'id' });
+      // Gracefully fall back if avatar_url column has not been added to Supabase yet
+      if (error && avatarUrl && (error.message || '').toLowerCase().includes('avatar_url')) {
+        await supabase.from('profiles').upsert(
+          {
+            id: user.id,
+            display_name: displayName,
+            avatar_color: avatarColor,
+          },
+          { onConflict: 'id' }
+        );
+      }
     },
     []
   );
@@ -416,12 +550,14 @@ export function useCinemaStore() {
               comment: string;
               updated_at: string;
             };
+            const unpacked = unpackScoresFromDb(row.scores);
             const mapped: MovieRating = {
               id: row.id,
               movieId: row.movie_id,
               userId: row.user_id,
-              scores: row.scores || {},
+              scores: unpacked.scores,
               comment: row.comment || '',
+              medalOfHonour: unpacked.medalOfHonour,
               updatedAt: row.updated_at,
             };
             setState((prev) => {
@@ -512,6 +648,11 @@ export function useCinemaStore() {
         { event: '*', schema: 'public', table: 'profiles' },
         scheduleSilentSync
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'movie_connections' },
+        scheduleSilentSync
+      )
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
           setRealtimeConnected(true);
@@ -532,10 +673,15 @@ export function useCinemaStore() {
   // Silently create a guest Supabase session on first write if user hasn't signed in yet
   const ensureCloudWriteSession = useCallback(async (): Promise<string | null> => {
     if (!usingSupabase || !supabase) return null;
-    if (supabaseAuthenticated && currentUserId) return currentUserId;
-    if (anonDisabledRef.current) {
-      setCloudWriteNeedsAuth(true);
-      return null;
+    if (supabaseAuthenticated && currentUserId) {
+      if (profileEnsuredUidRef.current !== currentUserId) {
+        const { data: userRes } = await supabase.auth.getUser();
+        if (userRes.user) {
+          await ensureUserProfile(userRes.user);
+          profileEnsuredUidRef.current = currentUserId;
+        }
+      }
+      return currentUserId;
     }
 
     const activeGuestName = guestName.trim() || 'Guest';
@@ -551,7 +697,6 @@ export function useCinemaStore() {
     });
 
     if (error || !data.user) {
-      anonDisabledRef.current = true;
       setCloudWriteNeedsAuth(true);
       return null;
     }
@@ -568,8 +713,9 @@ export function useCinemaStore() {
       },
       { onConflict: 'id' }
     );
+    profileEnsuredUidRef.current = data.user.id;
     return data.user.id;
-  }, [usingSupabase, supabaseAuthenticated, currentUserId, guestName]);
+  }, [usingSupabase, supabaseAuthenticated, currentUserId, guestName, ensureUserProfile]);
 
   // Supabase Auth helpers: Anonymous (Name-only), Google OAuth, Email/Password, Display Name update
   const signInAnonymously = useCallback(async (displayName: string): Promise<AuthActionResult> => {
@@ -619,6 +765,23 @@ export function useCinemaStore() {
   const signInWithGoogle = useCallback(async (): Promise<AuthActionResult> => {
     if (!supabase) return { ok: false, error: 'Supabase is not configured' };
     setAuthError(null);
+    // Pre-check provider status so the browser never redirects to a raw JSON 400 page
+    try {
+      const settingsRes = await fetch(`${supabaseUrl}/auth/v1/settings`, {
+        headers: { apikey: supabaseKey },
+      });
+      if (settingsRes.ok) {
+        const settings = (await settingsRes.json()) as { external?: { google?: boolean } };
+        if (settings.external?.google === false) {
+          const msg = 'Google Sign-In is not enabled in Supabase yet.';
+          setAuthError(msg);
+          return { ok: false, error: msg, code: 'google_disabled' };
+        }
+      }
+    } catch {
+      // proceed to normal OAuth flow if preflight check fails
+    }
+
     const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
@@ -741,68 +904,124 @@ export function useCinemaStore() {
       if (!uid) {
         return false;
       }
+
+      // Guarantee profile row exists before inserting rows with foreign keys to public.profiles
+      const { data: userRes } = await supabase.auth.getUser();
+      if (userRes.user) {
+        await ensureUserProfile(userRes.user);
+      }
+
       const catRows = INITIAL_SEED_STATE.categories.map((c) => ({
         name: c.name,
         color: c.color,
         created_by: uid,
       }));
-      await supabase.from('categories').upsert(catRows, { onConflict: 'name' });
-      const { data: savedCats } = await supabase.from('categories').select('id, name');
+      const { error: catErr } = await supabase
+        .from('categories')
+        .upsert(catRows, { onConflict: 'name' });
+      if (catErr) {
+        setDbError(catErr.message);
+        return false;
+      }
+
+      const { data: savedCats, error: fetchCatErr } = await supabase
+        .from('categories')
+        .select('id, name');
+      if (fetchCatErr) {
+        setDbError(fetchCatErr.message);
+        return false;
+      }
+
       const catIdMap: Record<string, string> = {};
       for (const seedCat of INITIAL_SEED_STATE.categories) {
         const match = (savedCats || []).find((row) => row.name === seedCat.name);
         if (match) catIdMap[seedCat.id] = match.id;
       }
 
-      const movieRows = INITIAL_SEED_STATE.movies.map((m, idx) => ({
-        title: m.title,
-        title_ru: m.titleRu || null,
-        original_title: m.originalTitle || null,
-        year: m.year || null,
-        runtime_minutes: m.runtimeMinutes || null,
-        director: m.director || null,
-        external_rating: m.externalRating || null,
-        external_rating_source: m.externalRatingSource || null,
-        imdb_id: m.imdbId || null,
-        genres: m.genres || [],
-        poster_url: m.posterUrl || null,
-        description: m.description,
-        description_ru: m.descriptionRu || '',
-        external_url: m.externalUrl || null,
-        media_type: m.mediaType,
-        note: m.note || null,
-        category_ids: m.categoryIds.map((id) => catIdMap[id]).filter(Boolean),
-        manual_order: idx,
-        added_by: uid,
-      }));
-
-      const { data: insertedMovies, error: moviesErr } = await supabase
+      // Avoid duplicating movies if starter catalog was already partially or fully imported
+      const { data: existingMovies } = await supabase
         .from('movies')
-        .insert(movieRows)
         .select('id, title, manual_order');
-
-      if (moviesErr) {
-        setDbError(moviesErr.message);
-        return false;
+      const existingByTitle = new Map<string, string>();
+      for (const em of existingMovies || []) {
+        existingByTitle.set(em.title.trim().toLowerCase(), em.id);
       }
 
       const movieIdMap: Record<string, string> = {};
-      INITIAL_SEED_STATE.movies.forEach((seedMovie, idx) => {
-        const match = (insertedMovies || []).find(
-          (row) => row.manual_order === idx && row.title === seedMovie.title
-        );
-        if (match) movieIdMap[seedMovie.id] = match.id;
+      const moviesToInsert: Array<{ seedId: string; row: Record<string, unknown> }> = [];
+
+      INITIAL_SEED_STATE.movies.forEach((m, idx) => {
+        const existingId = existingByTitle.get(m.title.trim().toLowerCase());
+        if (existingId) {
+          movieIdMap[m.id] = existingId;
+          return;
+        }
+        moviesToInsert.push({
+          seedId: m.id,
+          row: {
+            title: m.title,
+            title_ru: m.titleRu || null,
+            original_title: m.originalTitle || null,
+            year: m.year || null,
+            runtime_minutes: m.runtimeMinutes || null,
+            director: m.director || null,
+            external_rating: m.externalRating || null,
+            external_rating_source: m.externalRatingSource || null,
+            imdb_id: m.imdbId || null,
+            genres: m.genres || [],
+            poster_url: m.posterUrl || null,
+            description: m.description,
+            description_ru: m.descriptionRu || '',
+            external_url: m.externalUrl || null,
+            media_type: m.mediaType,
+            note: m.note || null,
+            category_ids: m.categoryIds.map((id) => catIdMap[id]).filter(Boolean),
+            manual_order: idx,
+            added_by: uid,
+          },
+        });
       });
 
-      const colRows = INITIAL_SEED_STATE.collections.map((col) => ({
-        name: col.name,
-        description: col.description,
-        movie_ids: col.movieIds.map((id) => movieIdMap[id]).filter(Boolean),
-        created_by: uid,
-      }));
+      // Insert in batches of 50 for fast, reliable uploads
+      const BATCH_SIZE = 50;
+      for (let i = 0; i < moviesToInsert.length; i += BATCH_SIZE) {
+        const batch = moviesToInsert.slice(i, i + BATCH_SIZE);
+        const { data: insertedBatch, error: moviesErr } = await supabase
+          .from('movies')
+          .insert(batch.map((b) => b.row))
+          .select('id, title, manual_order');
+
+        if (moviesErr) {
+          setDbError(moviesErr.message);
+          return false;
+        }
+
+        for (const item of batch) {
+          const match = (insertedBatch || []).find(
+            (row) => row.manual_order === item.row.manual_order && row.title === item.row.title
+          );
+          if (match) movieIdMap[item.seedId] = match.id;
+        }
+      }
+
+      const { data: existingCols } = await supabase.from('collections').select('name');
+      const existingColNames = new Set((existingCols || []).map((c) => c.name));
+
+      const colRows = INITIAL_SEED_STATE.collections
+        .filter((col) => !existingColNames.has(col.name))
+        .map((col) => ({
+          name: col.name,
+          description: col.description,
+          movie_ids: col.movieIds.map((id) => movieIdMap[id]).filter(Boolean),
+          created_by: uid,
+        }));
 
       if (colRows.length > 0) {
-        await supabase.from('collections').insert(colRows);
+        const { error: colErr } = await supabase.from('collections').insert(colRows);
+        if (colErr) {
+          setDbError(colErr.message);
+          return false;
+        }
       }
 
       await fetchSupabaseData();
@@ -813,7 +1032,7 @@ export function useCinemaStore() {
     } finally {
       setSeedingCloud(false);
     }
-  }, [usingSupabase, ensureCloudWriteSession, fetchSupabaseData]);
+  }, [usingSupabase, ensureCloudWriteSession, ensureUserProfile, fetchSupabaseData]);
 
   const foundProfile = state.users.find((u) => u.id === currentUserId);
   const currentUser: UserProfile =
@@ -826,13 +1045,19 @@ export function useCinemaStore() {
           isAnonymous: true,
         }
       : foundProfile
-      ? { ...foundProfile, isAnonymous: authUserMeta?.isAnonymous }
+      ? {
+          ...foundProfile,
+          avatarUrl: foundProfile.avatarUrl || authUserMeta?.avatarUrl,
+          email: foundProfile.email || authUserMeta?.email,
+          isAnonymous: authUserMeta?.isAnonymous,
+        }
       : authUserMeta && currentUserId
       ? {
           id: currentUserId,
           name: authUserMeta.name,
           initials: getInitials(authUserMeta.name),
           color: authUserMeta.color,
+          avatarUrl: authUserMeta.avatarUrl,
           email: authUserMeta.email,
           isAnonymous: authUserMeta.isAnonymous,
         }
@@ -868,23 +1093,35 @@ export function useCinemaStore() {
       if (usingSupabase && supabase) {
         const cloudUid = await ensureCloudWriteSession();
         if (!cloudUid) return;
-        if (willBeWatched) {
-          await supabase
-            .from('watched')
-            .upsert({ movie_id: movieId, user_id: cloudUid }, { onConflict: 'movie_id,user_id' });
-        } else {
-          await supabase.from('watched').delete().match({ movie_id: movieId, user_id: cloudUid });
+        const { error } = willBeWatched
+          ? await supabase
+              .from('watched')
+              .upsert({ movie_id: movieId, user_id: cloudUid }, { onConflict: 'movie_id,user_id' })
+          : await supabase.from('watched').delete().match({ movie_id: movieId, user_id: cloudUid });
+        if (error) {
+          setDbError(error.message);
+        }
+        if (uid !== cloudUid) {
+          await fetchSupabaseData(true);
         }
       }
     },
-    [currentUser.id, usingSupabase, ensureCloudWriteSession]
+    [currentUser.id, usingSupabase, ensureCloudWriteSession, fetchSupabaseData]
   );
 
-  // Save or update multi-criteria rating for current user
+  // Save or update multi-criteria rating (and optional Medal of Honour) for current user
   const saveRating = useCallback(
-    async (movieId: string, scores: Record<string, number>, comment: string) => {
+    async (
+      movieId: string,
+      scores: Record<string, number>,
+      comment: string,
+      medalOfHonour?: boolean
+    ) => {
       const uid = currentUser.id;
       const now = new Date().toISOString();
+      const existing = state.ratings.find((r) => r.movieId === movieId && r.userId === uid);
+      const resolvedMedal =
+        medalOfHonour !== undefined ? medalOfHonour : Boolean(existing?.medalOfHonour);
 
       setState((prev) => {
         const existingIdx = prev.ratings.findIndex(
@@ -896,6 +1133,7 @@ export function useCinemaStore() {
             ...updatedRatings[existingIdx],
             scores,
             comment: comment.trim(),
+            medalOfHonour: resolvedMedal,
             updatedAt: now,
           };
         } else {
@@ -905,6 +1143,7 @@ export function useCinemaStore() {
             userId: uid,
             scores,
             comment: comment.trim(),
+            medalOfHonour: resolvedMedal,
             updatedAt: now,
           });
         }
@@ -929,22 +1168,127 @@ export function useCinemaStore() {
       if (usingSupabase && supabase) {
         const cloudUid = await ensureCloudWriteSession();
         if (!cloudUid) return;
-        await supabase.from('ratings').upsert(
+        const packedScores = packScoresForDb(scores, resolvedMedal);
+        const { error: ratErr } = await supabase.from('ratings').upsert(
           {
             movie_id: movieId,
             user_id: cloudUid,
-            scores,
+            scores: packedScores,
             comment: comment.trim(),
             updated_at: now,
           },
           { onConflict: 'movie_id,user_id' }
         );
-        await supabase
+        const { error: watchErr } = await supabase
           .from('watched')
           .upsert({ movie_id: movieId, user_id: cloudUid }, { onConflict: 'movie_id,user_id' });
+        if (ratErr || watchErr) {
+          setDbError((ratErr || watchErr)!.message);
+        }
+        if (uid !== cloudUid) {
+          await fetchSupabaseData(true);
+        }
       }
     },
-    [currentUser, usingSupabase, ensureCloudWriteSession]
+    [currentUser, state.ratings, usingSupabase, ensureCloudWriteSession, fetchSupabaseData]
+  );
+
+  // 1-click toggle for Medal of Honour ("on another level beyond 5/5")
+  const toggleMedalOfHonour = useCallback(
+    async (movieId: string) => {
+      const uid = currentUser.id;
+      const now = new Date().toISOString();
+      const existing = state.ratings.find((r) => r.movieId === movieId && r.userId === uid);
+      const nextMedal = !existing?.medalOfHonour;
+      const existingScores = existing?.scores || {};
+      const existingComment = existing?.comment || '';
+      const hasNumericScores = Object.values(existingScores).some(
+        (v) => typeof v === 'number' && v >= 1 && v <= 5
+      );
+      const shouldDeleteEmpty = !nextMedal && !hasNumericScores && !existingComment.trim();
+
+      setState((prev) => {
+        const existingIdx = prev.ratings.findIndex(
+          (r) => r.movieId === movieId && r.userId === uid
+        );
+        let updatedRatings = [...prev.ratings];
+        if (shouldDeleteEmpty) {
+          updatedRatings = updatedRatings.filter(
+            (r) => !(r.movieId === movieId && r.userId === uid)
+          );
+        } else if (existingIdx >= 0) {
+          updatedRatings[existingIdx] = {
+            ...updatedRatings[existingIdx],
+            medalOfHonour: nextMedal,
+            updatedAt: now,
+          };
+        } else {
+          updatedRatings.push({
+            id: createId('rat'),
+            movieId,
+            userId: uid,
+            scores: {},
+            comment: '',
+            medalOfHonour: true,
+            updatedAt: now,
+          });
+        }
+
+        const updatedMovies = nextMedal
+          ? prev.movies.map((m) =>
+              m.id === movieId && !m.watchedBy.includes(uid)
+                ? { ...m, watchedBy: [...m.watchedBy, uid] }
+                : m
+            )
+          : prev.movies;
+
+        const hasUser = prev.users.some((u) => u.id === uid);
+        const updatedUsers = hasUser ? prev.users : [...prev.users, currentUser];
+
+        return {
+          ...prev,
+          users: updatedUsers,
+          ratings: updatedRatings,
+          movies: updatedMovies,
+        };
+      });
+
+      if (usingSupabase && supabase) {
+        const cloudUid = await ensureCloudWriteSession();
+        if (!cloudUid) return;
+
+        if (shouldDeleteEmpty) {
+          const { error } = await supabase
+            .from('ratings')
+            .delete()
+            .match({ movie_id: movieId, user_id: cloudUid });
+          if (error) setDbError(error.message);
+        } else {
+          const packedScores = packScoresForDb(existingScores, nextMedal);
+          const { error: ratErr } = await supabase.from('ratings').upsert(
+            {
+              movie_id: movieId,
+              user_id: cloudUid,
+              scores: packedScores,
+              comment: existingComment,
+              updated_at: now,
+            },
+            { onConflict: 'movie_id,user_id' }
+          );
+          if (ratErr) setDbError(ratErr.message);
+          if (nextMedal) {
+            await supabase
+              .from('watched')
+              .upsert({ movie_id: movieId, user_id: cloudUid }, { onConflict: 'movie_id,user_id' });
+          }
+        }
+
+        if (uid !== cloudUid) {
+          await fetchSupabaseData(true);
+        }
+      }
+    },
+    [currentUser, state.ratings, usingSupabase, ensureCloudWriteSession, fetchSupabaseData]
   );
 
   const deleteRating = useCallback(
@@ -958,14 +1302,23 @@ export function useCinemaStore() {
       if (usingSupabase && supabase) {
         const cloudUid = await ensureCloudWriteSession();
         if (!cloudUid) return;
-        await supabase.from('ratings').delete().match({ movie_id: movieId, user_id: cloudUid });
+        const { error } = await supabase
+          .from('ratings')
+          .delete()
+          .match({ movie_id: movieId, user_id: cloudUid });
+        if (error) {
+          setDbError(error.message);
+        }
+        if (uid !== cloudUid) {
+          await fetchSupabaseData(true);
+        }
       }
     },
-    [currentUser.id, usingSupabase, ensureCloudWriteSession]
+    [currentUser.id, usingSupabase, ensureCloudWriteSession, fetchSupabaseData]
   );
 
   const addMovie = useCallback(
-    async (payload: NewMoviePayload) => {
+    async (payload: NewMoviePayload): Promise<string | undefined> => {
       const newMovieId = createId('m');
       const now = new Date().toISOString();
 
@@ -992,6 +1345,7 @@ export function useCinemaStore() {
             note: payload.note?.trim() || undefined,
             categoryIds: payload.categoryIds,
             watchedBy: [],
+            addedByUserId: currentUser.id,
             manualOrder: minOrder - 1,
             createdAt: now,
           };
@@ -1013,13 +1367,13 @@ export function useCinemaStore() {
 
       if (!usingSupabase || !supabase) {
         applyLocalAdd();
-        return;
+        return newMovieId;
       }
 
       const cloudUid = await ensureCloudWriteSession();
       if (!cloudUid) {
         applyLocalAdd();
-        return;
+        return newMovieId;
       }
 
       const minOrder = state.movies.reduce((min, m) => Math.min(min, m.manualOrder), 0);
@@ -1051,7 +1405,7 @@ export function useCinemaStore() {
 
       if (error) {
         setDbError(error.message);
-        return;
+        return undefined;
       }
 
       if (inserted?.id && payload.collectionIds?.length) {
@@ -1066,8 +1420,139 @@ export function useCinemaStore() {
         }
       }
       await fetchSupabaseData(true);
+      return inserted?.id;
     },
-    [usingSupabase, state.movies, state.collections, ensureCloudWriteSession, fetchSupabaseData]
+    [usingSupabase, state.movies, state.collections, currentUser.id, ensureCloudWriteSession, fetchSupabaseData]
+  );
+
+  // Save discovered (Wikidata plot motifs) or manual Obsidian-style movie connections
+  const saveMovieConnections = useCallback(
+    async (
+      items: Array<{
+        sourceMovieId: string;
+        targetMovieId: string;
+        strength: number;
+        connectionType: MovieConnection['connectionType'];
+        reason: string;
+        reasonRu?: string;
+        sourceKind: MovieConnection['sourceKind'];
+      }>
+    ) => {
+      if (items.length === 0) return;
+      const now = new Date().toISOString();
+
+      // Normalize undirected pair ordering so A<->B is stored once cleanly
+      const normalized = items
+        .filter((it) => it.sourceMovieId && it.targetMovieId && it.sourceMovieId !== it.targetMovieId)
+        .map((it) => {
+          const [a, b] =
+            it.sourceMovieId < it.targetMovieId
+              ? [it.sourceMovieId, it.targetMovieId]
+              : [it.targetMovieId, it.sourceMovieId];
+          return { ...it, sourceMovieId: a, targetMovieId: b };
+        });
+
+      if (normalized.length === 0) return;
+
+      setState((prev) => {
+        const nextList = [...prev.connections];
+        for (const item of normalized) {
+          const idx = nextList.findIndex(
+            (c) =>
+              (c.sourceMovieId === item.sourceMovieId && c.targetMovieId === item.targetMovieId) ||
+              (c.sourceMovieId === item.targetMovieId && c.targetMovieId === item.sourceMovieId)
+          );
+          const entry: MovieConnection = {
+            id: idx >= 0 ? nextList[idx].id : createId('conn'),
+            sourceMovieId: item.sourceMovieId,
+            targetMovieId: item.targetMovieId,
+            strength: item.strength,
+            connectionType: item.connectionType,
+            reason: item.reason,
+            reasonRu: item.reasonRu,
+            sourceKind: item.sourceKind,
+            createdBy: currentUser.id,
+            createdAt: now,
+          };
+          if (idx >= 0) {
+            // Never overwrite a manual user link with an auto Wikidata link
+            if (nextList[idx].sourceKind === 'user' && item.sourceKind !== 'user') continue;
+            nextList[idx] = entry;
+          } else {
+            nextList.push(entry);
+          }
+        }
+        saveCachedConnections(nextList);
+        return { ...prev, connections: nextList };
+      });
+
+      if (!usingSupabase || !supabase || !connectionsTableReady) return;
+
+      const isManualUserAction = normalized.some((item) => item.sourceKind === 'user');
+      // For background auto-discovered links, persist silently only if already signed in
+      // (so browsing the graph never pops up the auth warning banner)
+      let cloudUid: string | null = null;
+      if (isManualUserAction) {
+        cloudUid = await ensureCloudWriteSession();
+      } else if (supabaseAuthenticated && currentUserId) {
+        cloudUid = currentUserId;
+      }
+      if (!cloudUid) return;
+
+      const rows = normalized.map((item) => ({
+        source_movie_id: item.sourceMovieId,
+        target_movie_id: item.targetMovieId,
+        strength: Math.max(1, Math.min(100, Math.round(item.strength))),
+        connection_type: item.connectionType,
+        reason: item.reason,
+        reason_ru: item.reasonRu || '',
+        source_kind: item.sourceKind,
+        created_by: cloudUid,
+      }));
+
+      const { error } = await supabase
+        .from('movie_connections')
+        .upsert(rows, { onConflict: 'source_movie_id,target_movie_id' });
+
+      if (error && isMissingTableError(error)) {
+        setConnectionsTableReady(false);
+      }
+    },
+    [
+      usingSupabase,
+      connectionsTableReady,
+      supabaseAuthenticated,
+      currentUserId,
+      currentUser.id,
+      ensureCloudWriteSession,
+    ]
+  );
+
+  const deleteMovieConnection = useCallback(
+    async (movieA: string, movieB: string) => {
+      const [a, b] = movieA < movieB ? [movieA, movieB] : [movieB, movieA];
+      setState((prev) => {
+        const nextList = prev.connections.filter(
+          (c) =>
+            !(
+              (c.sourceMovieId === a && c.targetMovieId === b) ||
+              (c.sourceMovieId === b && c.targetMovieId === a)
+            )
+        );
+        saveCachedConnections(nextList);
+        return { ...prev, connections: nextList };
+      });
+
+      if (!usingSupabase || !supabase || !connectionsTableReady) return;
+      const cloudUid = await ensureCloudWriteSession();
+      if (!cloudUid) return;
+
+      await supabase
+        .from('movie_connections')
+        .delete()
+        .or(`and(source_movie_id.eq.${a},target_movie_id.eq.${b}),and(source_movie_id.eq.${b},target_movie_id.eq.${a})`);
+    },
+    [usingSupabase, connectionsTableReady, ensureCloudWriteSession]
   );
 
   const updateMovie = useCallback(
@@ -1403,6 +1888,7 @@ export function useCinemaStore() {
     signOut,
     toggleWatched,
     saveRating,
+    toggleMedalOfHonour,
     deleteRating,
     addMovie,
     updateMovie,
@@ -1418,5 +1904,8 @@ export function useCinemaStore() {
     deleteCriterion,
     resetCriteriaToDefault,
     resetDemoData,
+    saveMovieConnections,
+    deleteMovieConnection,
+    connectionsTableReady,
   };
 }

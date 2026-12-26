@@ -4375,6 +4375,7 @@ function buildSeedState(): AppState {
     movies,
     ratings,
     collections,
+    connections: [],
   };
 }
 

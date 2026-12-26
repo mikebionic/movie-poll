@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   Film,
+  GitFork,
   LayoutGrid,
   LogOut,
   Menu,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import { COPY } from '../lib/i18n';
 import { ActiveTab, Language, UserProfile } from '../types';
+import { UserAvatar } from './UserAvatar';
 
 interface HeaderProps {
   lang: Language;
@@ -113,6 +115,7 @@ export const Header: React.FC<HeaderProps> = ({
             [
               { id: 'catalog', label: t.nav.catalog, icon: LayoutGrid },
               { id: 'board', label: t.nav.board, icon: Rows3 },
+              { id: 'graph', label: t.nav.graph, icon: GitFork },
               { id: 'criteria', label: t.nav.criteria, icon: SlidersHorizontal },
             ] as const
           ).map((item) => {
@@ -146,12 +149,7 @@ export const Header: React.FC<HeaderProps> = ({
                 onClick={() => setUserMenuOpen((prev) => !prev)}
                 className="flex items-center gap-2 rounded-xl border border-white/[0.13] bg-white/[0.06] px-2.5 py-1.5 text-xs font-medium text-white/90 backdrop-blur-xl transition-colors hover:bg-white/[0.11] cursor-pointer whitespace-nowrap shrink-0"
               >
-                <span
-                  className="flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-bold text-white shadow-inner"
-                  style={{ backgroundColor: currentUser.color }}
-                >
-                  {currentUser.initials}
-                </span>
+                <UserAvatar user={currentUser} size="md" className="shadow-inner" />
                 <span className="hidden sm:inline max-w-[110px] truncate">{currentUser.name}</span>
                 <ChevronDown className="h-3.5 w-3.5 text-white/50" />
               </button>
@@ -179,12 +177,7 @@ export const Header: React.FC<HeaderProps> = ({
                           }`}
                         >
                           <span className="flex items-center gap-2.5">
-                            <span
-                              className="flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-bold text-white"
-                              style={{ backgroundColor: user.color }}
-                            >
-                              {user.initials}
-                            </span>
+                            <UserAvatar user={user} size="md" />
                             <span>{user.name}</span>
                           </span>
                           {active && <Check className="h-3.5 w-3.5 text-[#5AC8FA]" />}
@@ -216,12 +209,7 @@ export const Header: React.FC<HeaderProps> = ({
                 onClick={() => setUserMenuOpen((prev) => !prev)}
                 className="flex items-center gap-2 rounded-xl border border-white/[0.13] bg-white/[0.06] px-2.5 py-1.5 text-xs font-medium text-white/90 backdrop-blur-xl transition-colors hover:bg-white/[0.11] cursor-pointer whitespace-nowrap shrink-0"
               >
-                <span
-                  className="flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-bold text-white"
-                  style={{ backgroundColor: currentUser.color }}
-                >
-                  {currentUser.initials}
-                </span>
+                <UserAvatar user={currentUser} size="md" />
                 <span className="hidden sm:inline max-w-[120px] truncate">{currentUser.name}</span>
                 <ChevronDown className="h-3.5 w-3.5 text-white/50" />
               </button>

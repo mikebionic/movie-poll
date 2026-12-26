@@ -12,8 +12,11 @@ create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   display_name text not null,
   avatar_color text not null default '#0A84FF',
+  avatar_url text,
   created_at timestamptz not null default now()
 );
+
+alter table public.profiles add column if not exists avatar_url text;
 
 create or replace function public.handle_new_user()
 returns trigger
@@ -22,6 +25,7 @@ security definer set search_path = public
 as $$
 declare
   resolved_name text;
+  resolved_avatar text;
 begin
   resolved_name := coalesce(
     nullif(trim(new.raw_user_meta_data ->> 'display_name'), ''),
@@ -31,15 +35,24 @@ begin
     'Guest'
   );
 
-  insert into public.profiles (id, display_name, avatar_color)
+  resolved_avatar := coalesce(
+    nullif(trim(new.raw_user_meta_data ->> 'avatar_url'), ''),
+    nullif(trim(new.raw_user_meta_data ->> 'picture'), '')
+  );
+
+  insert into public.profiles (id, display_name, avatar_color, avatar_url)
   values (
     new.id,
     resolved_name,
-    coalesce(nullif(new.raw_user_meta_data ->> 'avatar_color', ''), '#0A84FF')
+    coalesce(nullif(new.raw_user_meta_data ->> 'avatar_color', ''), '#0A84FF'),
+    resolved_avatar
   )
   on conflict (id) do update
-    set display_name = excluded.display_name
-    where public.profiles.display_name = 'Guest';
+    set display_name = case
+          when public.profiles.display_name = 'Guest' then excluded.display_name
+          else public.profiles.display_name
+        end,
+        avatar_url = coalesce(excluded.avatar_url, public.profiles.avatar_url);
 
   return new;
 end;
@@ -142,6 +155,23 @@ create table if not exists public.collections (
   created_at timestamptz not null default now()
 );
 
+create table if not exists public.movie_connections (
+  id uuid primary key default uuid_generate_v4(),
+  source_movie_id uuid not null references public.movies(id) on delete cascade,
+  target_movie_id uuid not null references public.movies(id) on delete cascade,
+  strength integer not null default 75 check (strength >= 1 and strength <= 100),
+  connection_type text not null default 'plot_motif',
+  reason text not null default '',
+  reason_ru text not null default '',
+  source_kind text not null default 'wikidata',
+  created_by uuid references public.profiles(id) on delete set null,
+  created_at timestamptz not null default now(),
+  unique (source_movie_id, target_movie_id)
+);
+
+create index if not exists idx_movie_connections_source on public.movie_connections (source_movie_id);
+create index if not exists idx_movie_connections_target on public.movie_connections (target_movie_id);
+
 alter table public.profiles enable row level security;
 alter table public.categories enable row level security;
 alter table public.criteria enable row level security;
@@ -149,6 +179,7 @@ alter table public.movies enable row level security;
 alter table public.ratings enable row level security;
 alter table public.watched enable row level security;
 alter table public.collections enable row level security;
+alter table public.movie_connections enable row level security;
 
 drop policy if exists "Profiles readable by authenticated" on public.profiles;
 drop policy if exists "Profiles readable by everyone" on public.profiles;
@@ -230,18 +261,26 @@ drop policy if exists "Collections manageable by authenticated" on public.collec
 create policy "Collections manageable by authenticated"
   on public.collections for all to authenticated using (true) with check (true);
 
+drop policy if exists "Connections readable by everyone" on public.movie_connections;
+create policy "Connections readable by everyone"
+  on public.movie_connections for select to anon, authenticated using (true);
+drop policy if exists "Connections manageable by authenticated" on public.movie_connections;
+create policy "Connections manageable by authenticated"
+  on public.movie_connections for all to authenticated using (true) with check (true);
+
 alter table public.movies replica identity full;
 alter table public.ratings replica identity full;
 alter table public.watched replica identity full;
 alter table public.categories replica identity full;
 alter table public.criteria replica identity full;
 alter table public.collections replica identity full;
+alter table public.movie_connections replica identity full;
 
 do $$
 declare
   tbl text;
 begin
-  foreach tbl in array array['profiles', 'categories', 'criteria', 'movies', 'ratings', 'watched', 'collections']
+  foreach tbl in array array['profiles', 'categories', 'criteria', 'movies', 'ratings', 'watched', 'collections', 'movie_connections']
   loop
     if not exists (
       select 1
@@ -254,3 +293,9 @@ begin
     end if;
   end loop;
 end $$;
+
+grant usage on schema public to anon, authenticated;
+grant select on public.profiles, public.categories, public.criteria, public.movies, public.ratings, public.watched, public.collections, public.movie_connections to anon;
+grant select, insert, update, delete on public.profiles, public.categories, public.criteria, public.movies, public.ratings, public.watched, public.collections, public.movie_connections to authenticated;
+
+

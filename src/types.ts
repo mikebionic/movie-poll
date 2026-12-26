@@ -6,6 +6,7 @@ export interface UserProfile {
   name: string;
   initials: string;
   color: string;
+  avatarUrl?: string;
   email?: string;
   isAnonymous?: boolean;
 }
@@ -28,6 +29,7 @@ export interface MovieRating {
   userId: string;
   scores: Record<string, number>; // criterionId -> 1..5
   comment: string;
+  medalOfHonour?: boolean; // Exceptional "lives in my mind" distinction beyond 5/5
   updatedAt: string;
 }
 
@@ -51,6 +53,7 @@ export interface Movie {
   note?: string;
   categoryIds: string[];
   watchedBy: string[]; // array of userIds
+  addedByUserId?: string; // userId who added / recommended this movie
   manualOrder: number;
   createdAt: string;
 }
@@ -73,11 +76,13 @@ export interface SmartScoreBreakdown {
 }
 
 export type WatchFilter = 'all' | 'unwatched_by_me' | 'unwatched_by_all' | 'watched_by_all';
-export type ViewMode = 'grid' | 'board';
-export type ActiveTab = 'catalog' | 'board' | 'criteria';
+export type MemberListMode = 'top10' | 'honoured' | 'rated' | 'watched' | 'recommended';
+export type ViewMode = 'grid' | 'board' | 'graph';
+export type ActiveTab = 'catalog' | 'board' | 'graph' | 'criteria';
 
 export type SortOption =
   | 'smart_score'
+  | 'medals_desc'
   | 'imdb_desc'
   | 'watched_count'
   | 'votes_count'
@@ -86,6 +91,19 @@ export type SortOption =
   | `criterion:${string}`
   | `user:${string}`;
 
+export interface MovieConnection {
+  id: string;
+  sourceMovieId: string;
+  targetMovieId: string;
+  strength: number; // 1..100
+  connectionType: 'plot_motif' | 'wikidata' | 'manual' | 'director';
+  reason: string;
+  reasonRu?: string;
+  sourceKind: 'wikidata' | 'motif' | 'user';
+  createdBy?: string;
+  createdAt: string;
+}
+
 export interface AppState {
   users: UserProfile[];
   categories: Category[];
@@ -93,4 +111,5 @@ export interface AppState {
   movies: Movie[];
   ratings: MovieRating[];
   collections: MovieCollection[];
+  connections: MovieConnection[];
 }

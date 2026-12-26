@@ -7,7 +7,7 @@ const DEFAULT_SUPABASE_PUBLISHABLE_KEY =
 export const supabaseUrl = (
   import.meta.env.VITE_SUPABASE_URL || DEFAULT_SUPABASE_URL
 ).trim();
-const supabaseKey = (
+export const supabaseKey = (
   import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
   import.meta.env.VITE_SUPABASE_ANON_KEY ||
   DEFAULT_SUPABASE_PUBLISHABLE_KEY

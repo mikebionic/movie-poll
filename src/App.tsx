@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -12,6 +12,7 @@ import {
   Database,
   ExternalLink,
   Film,
+  GitFork,
   LayoutGrid,
   Loader2,
   Plus,
@@ -30,12 +31,19 @@ import { Header } from './components/Header';
 import { MovieCard } from './components/MovieCard';
 import { MovieDetailModal } from './components/MovieDetailModal';
 import { Sidebar } from './components/Sidebar';
-import { COPY } from './lib/i18n';
+import { SimilarityGraph } from './components/SimilarityGraph';
+import { COPY, getMovieDisplayText } from './lib/i18n';
+import {
+  discoverStorylineConnections,
+  enrichExternalSuggestion,
+  ExternalPlotSuggestion,
+} from './lib/movieConnectionsApi';
 import { DiscoveredMovie } from './lib/movieDiscovery';
-import { useCinemaStore } from './store/useCinemaStore';
+import { NewMoviePayload, useCinemaStore } from './store/useCinemaStore';
 import {
   ActiveTab,
   Language,
+  MemberListMode,
   Movie,
   MovieRating,
   SortOption,
@@ -76,6 +84,7 @@ export default function App() {
     signOut,
     toggleWatched,
     saveRating,
+    toggleMedalOfHonour,
     deleteRating,
     addMovie,
     updateMovie,
@@ -91,6 +100,7 @@ export default function App() {
     deleteCriterion,
     resetCriteriaToDefault,
     resetDemoData,
+    saveMovieConnections,
   } = useCinemaStore();
 
   const [lang, setLang] = useState<Language>(() => {
@@ -118,7 +128,9 @@ export default function App() {
   const [selectedCategoryIds, setSelectedCategoryIds] = useState<string[]>([]);
   const [selectedCollectionId, setSelectedCollectionId] = useState<string | null>(null);
   const [watchFilter, setWatchFilter] = useState<WatchFilter>('all');
-  const [selectedRaterUserId, setSelectedRaterUserId] = useState<string | null>(null);
+  const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
+  const [memberListMode, setMemberListMode] = useState<MemberListMode>('top10');
+  const [graphFocusMovieId, setGraphFocusMovieId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [sortOption, setSortOption] = useState<SortOption>('smart_score');
   const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
@@ -133,7 +145,53 @@ export default function App() {
   const [activeMovieState, setActiveMovieState] = useState<{
     movieId: string;
     focusRating: boolean;
+    focusConnections?: boolean;
   } | null>(null);
+
+  // Preserve exact catalog scroll position across MovieDetailModal open/rating/close
+  const savedScrollYRef = useRef<number | null>(null);
+  const wasModalOpenRef = useRef(false);
+
+  const handleOpenMovieDetail = useCallback(
+    (movie: Movie, focusRating = false, focusConnections = false) => {
+      if (!wasModalOpenRef.current) {
+        savedScrollYRef.current = window.scrollY;
+      }
+      setActiveMovieState({ movieId: movie.id, focusRating, focusConnections });
+    },
+    []
+  );
+
+  const handleCloseMovieDetail = useCallback(() => {
+    setActiveMovieState(null);
+  }, []);
+
+  useEffect(() => {
+    const isOpen = activeMovieState !== null;
+    if (isOpen) {
+      wasModalOpenRef.current = true;
+      document.body.style.overflow = 'hidden';
+      return;
+    }
+
+    if (wasModalOpenRef.current) {
+      wasModalOpenRef.current = false;
+      document.body.style.overflow = '';
+      const restoreY = savedScrollYRef.current;
+      savedScrollYRef.current = null;
+      if (restoreY !== null) {
+        window.requestAnimationFrame(() => {
+          window.scrollTo({ top: restoreY, behavior: 'instant' as ScrollBehavior });
+        });
+      }
+    }
+  }, [activeMovieState]);
+
+  useEffect(() => {
+    return () => {
+      document.body.style.overflow = '';
+    };
+  }, []);
 
   const handleCopySchemaSql = useCallback(async () => {
     try {
@@ -159,10 +217,11 @@ export default function App() {
   const [draggedMovieId, setDraggedMovieId] = useState<string | null>(null);
   const [dragOverMovieId, setDragOverMovieId] = useState<string | null>(null);
 
-  const viewMode: ViewMode = activeTab === 'board' ? 'board' : 'grid';
+  const viewMode: ViewMode =
+    activeTab === 'board' ? 'board' : activeTab === 'graph' ? 'graph' : 'grid';
 
   const handleViewModeChange = (mode: ViewMode) => {
-    setActiveTab(mode === 'board' ? 'board' : 'catalog');
+    setActiveTab(mode === 'board' ? 'board' : mode === 'graph' ? 'graph' : 'catalog');
   };
 
   // Compute Bayesian SmartScores across the entire catalog
@@ -192,7 +251,7 @@ export default function App() {
     return map;
   }, [state.ratings, currentUser.id]);
 
-  // Precompute weighted score per (userId, movieId) for member-rating sorting
+  // Precompute weighted score & Medal of Honour maps for sorting/filtering
   const memberWeightedScoreMap = useMemo(() => {
     const map: Record<string, Record<string, number>> = {};
     for (const r of state.ratings) {
@@ -204,6 +263,19 @@ export default function App() {
     }
     return map;
   }, [state.ratings, state.criteria]);
+
+  const { medalCountByMovie, memberMedalSetMap } = useMemo(() => {
+    const counts: Record<string, number> = {};
+    const byUser: Record<string, Set<string>> = {};
+    for (const r of state.ratings) {
+      if (r.medalOfHonour) {
+        counts[r.movieId] = (counts[r.movieId] || 0) + 1;
+        if (!byUser[r.userId]) byUser[r.userId] = new Set();
+        byUser[r.userId].add(r.movieId);
+      }
+    }
+    return { medalCountByMovie: counts, memberMedalSetMap: byUser };
+  }, [state.ratings]);
 
   const parseExternalRating = (val?: string): number => {
     if (!val) return -1;
@@ -222,6 +294,15 @@ export default function App() {
         if (sortOption === 'manual') {
           return a.manualOrder - b.manualOrder;
         }
+        if (sortOption === 'medals_desc') {
+          const mA = medalCountByMovie[a.id] ?? 0;
+          const mB = medalCountByMovie[b.id] ?? 0;
+          if (mB !== mA) return mB - mA;
+          const sA = bdA?.smartScore ?? -1;
+          const sB = bdB?.smartScore ?? -1;
+          if (sB !== sA) return sB - sA;
+          return parseExternalRating(b.externalRating) - parseExternalRating(a.externalRating);
+        }
         if (sortOption === 'imdb_desc') {
           const rA = parseExternalRating(a.externalRating);
           const rB = parseExternalRating(b.externalRating);
@@ -232,6 +313,9 @@ export default function App() {
           const sA = bdA?.smartScore ?? -1;
           const sB = bdB?.smartScore ?? -1;
           if (sB !== sA) return sB - sA;
+          const mA = medalCountByMovie[a.id] ?? 0;
+          const mB = medalCountByMovie[b.id] ?? 0;
+          if (mB !== mA) return mB - mA;
           const rA = parseExternalRating(a.externalRating);
           const rB = parseExternalRating(b.externalRating);
           if (rB !== rA) return rB - rA;
@@ -261,16 +345,19 @@ export default function App() {
         }
         if (sortOption.startsWith('user:')) {
           const targetUid = sortOption.slice('user:'.length);
+          const medA = memberMedalSetMap[targetUid]?.has(a.id) ? 1 : 0;
+          const medB = memberMedalSetMap[targetUid]?.has(b.id) ? 1 : 0;
           const uA = memberWeightedScoreMap[targetUid]?.[a.id] ?? -1;
           const uB = memberWeightedScoreMap[targetUid]?.[b.id] ?? -1;
           if (uB !== uA) return uB - uA;
+          if (medB !== medA) return medB - medA;
           return (bdB?.smartScore ?? -1) - (bdA?.smartScore ?? -1);
         }
         return 0;
       });
       return copy;
     },
-    [smartScoresByMovieId, sortOption, memberWeightedScoreMap]
+    [smartScoresByMovieId, sortOption, memberWeightedScoreMap, medalCountByMovie, memberMedalSetMap]
   );
 
   const activeCollection = useMemo(
@@ -309,9 +396,24 @@ export default function App() {
         return false;
       }
 
-      if (selectedRaterUserId) {
-        const hasRated = memberWeightedScoreMap[selectedRaterUserId]?.[movie.id] !== undefined;
-        if (!hasRated) return false;
+      if (selectedMemberId) {
+        const memberScore = memberWeightedScoreMap[selectedMemberId]?.[movie.id];
+        const hasMemberMedal = Boolean(memberMedalSetMap[selectedMemberId]?.has(movie.id));
+        if (memberListMode === 'top10') {
+          if (memberScore === undefined && !hasMemberMedal) return false;
+        } else if (memberListMode === 'honoured') {
+          if (!hasMemberMedal) return false;
+        } else if (memberListMode === 'rated') {
+          if (memberScore === undefined) return false;
+        } else if (memberListMode === 'watched') {
+          if (!movie.watchedBy.includes(selectedMemberId)) return false;
+        } else if (memberListMode === 'recommended') {
+          const isRecommended =
+            movie.addedByUserId === selectedMemberId ||
+            hasMemberMedal ||
+            (memberScore !== undefined && memberScore >= 4.5);
+          if (!isRecommended) return false;
+        }
       }
 
       if (query) {
@@ -333,14 +435,34 @@ export default function App() {
       return true;
     });
 
+    if (selectedMemberId && memberListMode === 'top10') {
+      const topRanked = [...matching].sort((a, b) => {
+        const medA = memberMedalSetMap[selectedMemberId]?.has(a.id) ? 1 : 0;
+        const medB = memberMedalSetMap[selectedMemberId]?.has(b.id) ? 1 : 0;
+        const uA = memberWeightedScoreMap[selectedMemberId]?.[a.id] ?? (medA ? 5 : -1);
+        const uB = memberWeightedScoreMap[selectedMemberId]?.[b.id] ?? (medB ? 5 : -1);
+        if (medB !== medA && Math.abs(uB - uA) < 0.01) return medB - medA;
+        if (uB !== uA) return uB - uA;
+        if (medB !== medA) return medB - medA;
+        const sA = smartScoresByMovieId[a.id]?.smartScore ?? -1;
+        const sB = smartScoresByMovieId[b.id]?.smartScore ?? -1;
+        if (sB !== sA) return sB - sA;
+        return parseExternalRating(b.externalRating) - parseExternalRating(a.externalRating);
+      });
+      return topRanked.slice(0, 10);
+    }
+
     return sortMoviesList(matching);
   }, [
     state.movies,
     state.users,
     activeCollection,
     selectedCategoryIds,
-    selectedRaterUserId,
+    selectedMemberId,
+    memberListMode,
     memberWeightedScoreMap,
+    memberMedalSetMap,
+    smartScoresByMovieId,
     watchFilter,
     currentUser.id,
     searchQuery,
@@ -386,26 +508,52 @@ export default function App() {
     );
   };
 
-  const handleSelectRater = useCallback((userId: string | null) => {
-    setSelectedRaterUserId(userId);
-    if (userId) {
-      setSortOption(`user:${userId}`);
-    } else {
-      setSortOption((prev) => (prev.startsWith('user:') ? 'smart_score' : prev));
-    }
-  }, []);
+  const handleSelectMember = useCallback(
+    (userId: string | null, mode?: MemberListMode) => {
+      setSelectedMemberId(userId);
+      if (userId) {
+        const nextMode = mode || 'top10';
+        setMemberListMode(nextMode);
+        if (nextMode === 'top10' || nextMode === 'rated' || nextMode === 'recommended') {
+          setSortOption(`user:${userId}`);
+        } else {
+          setSortOption((prev) => (prev.startsWith('user:') ? 'smart_score' : prev));
+        }
+        if (activeTab === 'criteria') setActiveTab('catalog');
+      } else {
+        setSortOption((prev) => (prev.startsWith('user:') ? 'smart_score' : prev));
+      }
+    },
+    [activeTab]
+  );
+
+  const handleChangeMemberListMode = useCallback(
+    (mode: MemberListMode) => {
+      setMemberListMode(mode);
+      if (selectedMemberId) {
+        if (mode === 'top10' || mode === 'rated' || mode === 'recommended') {
+          setSortOption(`user:${selectedMemberId}`);
+        } else {
+          setSortOption((prev) => (prev.startsWith('user:') ? 'smart_score' : prev));
+        }
+      }
+    },
+    [selectedMemberId]
+  );
 
   const handleSortChange = useCallback((nextSort: SortOption) => {
     setSortOption(nextSort);
     if (nextSort.startsWith('user:')) {
-      setSelectedRaterUserId(nextSort.slice('user:'.length));
+      setSelectedMemberId(nextSort.slice('user:'.length));
+      setMemberListMode('rated');
     }
   }, []);
 
   const handleResetFilters = () => {
     setSelectedCategoryIds([]);
     setSelectedCollectionId(null);
-    setSelectedRaterUserId(null);
+    setSelectedMemberId(null);
+    setMemberListMode('top10');
     setWatchFilter('all');
     setSearchQuery('');
     setSortOption((prev) => (prev.startsWith('user:') ? 'smart_score' : prev));
@@ -414,14 +562,101 @@ export default function App() {
   const hasActiveFilters =
     selectedCategoryIds.length > 0 ||
     selectedCollectionId !== null ||
-    selectedRaterUserId !== null ||
+    selectedMemberId !== null ||
     watchFilter !== 'all' ||
     searchQuery.trim().length > 0;
+
+  // Add a new movie AND automatically discover + save its plot-motif connections in the background
+  const handleAddMovieWithAutoLinks = useCallback(
+    async (payload: NewMoviePayload) => {
+      const createdId = await addMovie(payload);
+      if (createdId) {
+        const syntheticMovie: Movie = {
+          id: createdId,
+          title: payload.title,
+          titleRu: payload.titleRu,
+          originalTitle: payload.originalTitle,
+          year: payload.year,
+          director: payload.director,
+          imdbId: payload.imdbId,
+          genres: payload.genres,
+          description: payload.description,
+          descriptionRu: payload.descriptionRu,
+          mediaType: payload.mediaType,
+          categoryIds: payload.categoryIds,
+          watchedBy: [],
+          manualOrder: 0,
+          createdAt: new Date().toISOString(),
+        };
+        discoverStorylineConnections(syntheticMovie, state.movies)
+          .then((res) => {
+            if (res.internalLinks.length > 0) {
+              saveMovieConnections(
+                res.internalLinks.map((lnk) => ({
+                  sourceMovieId: createdId,
+                  targetMovieId: lnk.targetMovieId,
+                  strength: lnk.strength,
+                  connectionType: lnk.connectionType,
+                  reason: lnk.reason,
+                  reasonRu: lnk.reasonRu,
+                  sourceKind: 'wikidata',
+                }))
+              );
+            }
+          })
+          .catch(() => {
+            // ignore background discovery errors
+          });
+      }
+    },
+    [addMovie, state.movies, saveMovieConnections]
+  );
+
+  // Add an external Wikidata plot-similar suggestion directly to the mediathek AND link it to sourceMovieId
+  const handleAddExternalAndLink = useCallback(
+    async (sourceMovieId: string, suggestion: ExternalPlotSuggestion) => {
+      const enriched = await enrichExternalSuggestion(suggestion);
+      const createdId = await addMovie({
+        title: enriched.title,
+        titleRu: enriched.titleRu,
+        originalTitle: enriched.originalTitle || enriched.title,
+        year: enriched.year,
+        runtimeMinutes: enriched.runtimeMinutes,
+        director: enriched.director,
+        externalRating: enriched.externalRating,
+        externalRatingSource: enriched.externalRatingSource,
+        imdbId: enriched.imdbId,
+        genres: enriched.genres,
+        posterUrl: enriched.posterUrl,
+        description: enriched.description,
+        descriptionRu: enriched.descriptionRu,
+        externalUrl: enriched.externalUrl,
+        mediaType: enriched.mediaType,
+        categoryIds: [],
+        collectionIds: [],
+      });
+
+      if (createdId) {
+        await saveMovieConnections([
+          {
+            sourceMovieId,
+            targetMovieId: createdId,
+            strength: suggestion.strength,
+            connectionType: 'wikidata',
+            reason: suggestion.reason,
+            reasonRu: suggestion.reasonRu,
+            sourceKind: 'wikidata',
+          },
+        ]);
+      }
+    },
+    [addMovie, saveMovieConnections]
+  );
 
   // Save a discovered open-database movie directly to Supabase / local store
   const handleQuickSaveDiscovered = useCallback(
     async (item: DiscoveredMovie) => {
-      await addMovie({
+      await handleAddMovieWithAutoLinks({
         title: item.title,
         titleRu: item.titleRu,
         originalTitle: item.originalTitle || item.title,
@@ -441,7 +676,7 @@ export default function App() {
         collectionIds: selectedCollectionId ? [selectedCollectionId] : [],
       });
     },
-    [addMovie, selectedCategoryIds, selectedCollectionId]
+    [handleAddMovieWithAutoLinks, selectedCategoryIds, selectedCollectionId]
   );
 
   const handleCustomizeDiscovered = useCallback((item: DiscoveredMovie) => {
@@ -490,7 +725,22 @@ export default function App() {
     [smartScoresByMovieId]
   );
 
-  const renderMovieCard = (movie: Movie) => (
+  // Resolve active seed movie for the Obsidian Graph view
+  const effectiveGraphCenterId = useMemo(() => {
+    if (graphFocusMovieId && state.movies.some((m) => m.id === graphFocusMovieId)) {
+      return graphFocusMovieId;
+    }
+    return filteredMovies[0]?.id || state.movies[0]?.id || null;
+  }, [graphFocusMovieId, filteredMovies, state.movies]);
+
+  const handleOpenInGraph = useCallback((movieId: string) => {
+    setGraphFocusMovieId(movieId);
+    setActiveTab('graph');
+  }, []);
+
+  const isTop10Mode = Boolean(selectedMemberId && memberListMode === 'top10');
+
+  const renderMovieCard = (movie: Movie, rankBadge?: number) => (
     <MovieCard
       key={movie.id}
       lang={lang}
@@ -512,21 +762,33 @@ export default function App() {
       }
       movieRatings={ratingsByMovieId[movie.id] || []}
       userRating={currentUserRatingsByMovie[movie.id]}
-      selectedRaterUserId={selectedRaterUserId}
+      selectedRaterUserId={selectedMemberId}
+      rankBadge={rankBadge}
       isManualSort={sortOption === 'manual'}
       isDragging={draggedMovieId === movie.id}
       isDragOver={dragOverMovieId === movie.id}
-      onOpenDetail={(m, focusRating) =>
-        setActiveMovieState({ movieId: m.id, focusRating: Boolean(focusRating) })
-      }
+      onOpenDetail={(m, focusRating) => handleOpenMovieDetail(m, Boolean(focusRating), false)}
+      onOpenConnections={(m) => handleOpenMovieDetail(m, false, true)}
       onToggleWatched={toggleWatched}
+      onToggleMedalOfHonour={toggleMedalOfHonour}
       onCategoryClick={(catId) => {
         if (!selectedCategoryIds.includes(catId)) {
           setSelectedCategoryIds((prev) => [...prev, catId]);
         }
         if (activeTab === 'criteria') setActiveTab('catalog');
       }}
-      onSelectRater={(uid) => handleSelectRater(selectedRaterUserId === uid ? null : uid)}
+      onSelectRater={(uid) =>
+        handleSelectMember(
+          selectedMemberId === uid && memberListMode === 'rated' ? null : uid,
+          'rated'
+        )
+      }
+      onSelectWatchedUser={(uid) =>
+        handleSelectMember(
+          selectedMemberId === uid && memberListMode === 'watched' ? null : uid,
+          'watched'
+        )
+      }
       onDragStart={handleDragStart}
       onDragOver={handleDragOver}
       onDrop={handleDrop}
@@ -564,6 +826,7 @@ export default function App() {
           [
             { id: 'catalog', label: t.nav.catalog, icon: LayoutGrid },
             { id: 'board', label: t.nav.board, icon: Rows3 },
+            { id: 'graph', label: t.nav.graph, icon: GitFork },
             { id: 'criteria', label: t.nav.criteria, icon: SlidersHorizontal },
           ] as const
         ).map((tab) => {
@@ -741,9 +1004,13 @@ export default function App() {
                 onViewModeChange={handleViewModeChange}
                 criteria={state.criteria}
                 users={state.users}
+                currentUser={currentUser}
                 ratings={state.ratings}
-                selectedRaterUserId={selectedRaterUserId}
-                onSelectRater={handleSelectRater}
+                memberWeightedScoreMap={memberWeightedScoreMap}
+                selectedMemberId={selectedMemberId}
+                memberListMode={memberListMode}
+                onSelectMember={handleSelectMember}
+                onChangeMemberListMode={handleChangeMemberListMode}
                 existingMovies={state.movies}
                 filteredCount={filteredMovies.length}
                 totalCount={state.movies.length}
@@ -816,9 +1083,54 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+              ) : viewMode === 'graph' && effectiveGraphCenterId ? (
+                <div className="space-y-3">
+                  {/* Center movie selector bar for jumping straight to any title in the Obsidian graph */}
+                  <div className="apple-glass-subtle flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-2.5 text-xs">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <span className="shrink-0 font-semibold text-white/60">
+                        {t.graph.pickSeed}
+                      </span>
+                      <select
+                        value={effectiveGraphCenterId}
+                        onChange={(e) => setGraphFocusMovieId(e.target.value)}
+                        className="apple-input max-w-md flex-1 rounded-xl px-3 py-1.5 text-xs font-semibold text-white cursor-pointer"
+                      >
+                        {(filteredMovies.length > 0 ? filteredMovies : state.movies).map((m) => (
+                          <option key={m.id} value={m.id} className="bg-[#0F1522]">
+                            {getMovieDisplayText(m, lang).primaryTitle}
+                            {m.year ? ` (${m.year})` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <SimilarityGraph
+                    lang={lang}
+                    centerMovieId={effectiveGraphCenterId}
+                    allMovies={state.movies}
+                    categories={state.categories}
+                    collections={state.collections}
+                    ratings={state.ratings}
+                    criteria={state.criteria}
+                    connections={state.connections}
+                    smartScoresByMovieId={smartScoresByMovieId}
+                    currentUserId={currentUser.id}
+                    onFocusMovie={(nextId) => setGraphFocusMovieId(nextId)}
+                    onOpenMovieDetail={(m, focusRating) =>
+                      handleOpenMovieDetail(m, Boolean(focusRating))
+                    }
+                    onToggleWatched={toggleWatched}
+                    onSaveConnections={saveMovieConnections}
+                    onAddExternalAndLink={handleAddExternalAndLink}
+                  />
+                </div>
               ) : viewMode === 'grid' ? (
                 <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-                  {filteredMovies.map((movie) => renderMovieCard(movie))}
+                  {filteredMovies.map((movie, idx) =>
+                    renderMovieCard(movie, isTop10Mode ? idx + 1 : undefined)
+                  )}
                 </div>
               ) : (
                 <div className="space-y-8">
@@ -878,6 +1190,10 @@ export default function App() {
         <MovieDetailModal
           lang={lang}
           movie={activeMovie}
+          allMovies={state.movies}
+          allRatings={state.ratings}
+          connections={state.connections}
+          smartScoresByMovieId={smartScoresByMovieId}
           categories={state.categories}
           collections={state.collections}
           criteria={state.criteria}
@@ -896,13 +1212,22 @@ export default function App() {
             }
           }
           initialFocusRating={activeMovieState?.focusRating}
-          onClose={() => setActiveMovieState(null)}
+          initialFocusConnections={activeMovieState?.focusConnections}
+          onClose={handleCloseMovieDetail}
           onToggleWatched={toggleWatched}
+          onToggleMedalOfHonour={toggleMedalOfHonour}
           onSaveRating={saveRating}
           onDeleteRating={deleteRating}
           onUpdateMovie={updateMovie}
           onDeleteMovie={deleteMovie}
           onToggleMovieInCollection={toggleMovieInCollection}
+          onSelectMember={(uid, mode) => handleSelectMember(uid, mode)}
+          onSelectMovie={(nextMovieId) =>
+            setActiveMovieState({ movieId: nextMovieId, focusRating: false, focusConnections: false })
+          }
+          onOpenInGraph={handleOpenInGraph}
+          onSaveConnections={saveMovieConnections}
+          onAddExternalAndLink={handleAddExternalAndLink}
         />
       )}
 
@@ -917,7 +1242,7 @@ export default function App() {
             setAddModalOpen(false);
             setPrefillDiscovered(null);
           }}
-          onAddMovie={addMovie}
+          onAddMovie={handleAddMovieWithAutoLinks}
         />
       )}
 
